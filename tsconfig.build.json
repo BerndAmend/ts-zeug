@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "inlineSources": true,
+    "outDir": "dist",
+    "rootDir": ".",
+    "types": ["node"]
+  },
+  "include": ["mod.ts", "helper/**/*.ts", "mqtt/**/*.ts", "msgpack/**/*.ts"],
+  "exclude": [
+    "**/*_test.ts",
+    "test_util.ts",
+    "examples/**",
+    "mqtt/Mosquitto.ts",
+    "node_modules/**"
+  ]
+}

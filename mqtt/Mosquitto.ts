@@ -6,6 +6,51 @@
  * @license MIT
  * @copyright 2023-2026 Bernd Amend
  */
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+/**
+ * Locates the `mosquitto` broker binary.
+ *
+ * Checks, in order:
+ *   1. the `MQTT_TEST_MOSQUITTO` environment variable (explicit override),
+ *   2. `mosquitto` on the `PATH`,
+ *   3. the Homebrew `sbin` directory (`mosquitto` is installed there on macOS),
+ *   4. common system locations.
+ *
+ * @returns The path/command to use, or `undefined` when mosquitto is missing.
+ */
+export function findMosquitto(): string | undefined {
+  const override = process.env.MQTT_TEST_MOSQUITTO;
+  if (override) {
+    return existsSync(override) ? override : undefined;
+  }
+
+  if (spawnSync("mosquitto", ["-h"], { stdio: "ignore" }).error === undefined) {
+    return "mosquitto";
+  }
+
+  const candidates: string[] = [];
+  const brew = spawnSync("brew", ["--prefix", "mosquitto"], {
+    encoding: "utf8",
+  });
+  if (brew.status === 0 && brew.stdout) {
+    candidates.push(join(brew.stdout.trim(), "sbin", "mosquitto"));
+  }
+  candidates.push(
+    "/opt/homebrew/sbin/mosquitto",
+    "/usr/local/sbin/mosquitto",
+    "/usr/sbin/mosquitto",
+    "/usr/bin/mosquitto",
+  );
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
 
 /**
  * Manages a local `mosquitto` process started with a generated configuration.
@@ -20,23 +65,36 @@
  * ```
  */
 export class Mosquitto {
+  /** Port for the plain MQTT listener. */
+  port: number;
+  /** Optional bind address for the listeners. */
+  brokerBindAddress: string;
+
+  #tempDir: string;
+  #configFilename: string;
+  #child: ChildProcess | undefined;
+  #startError: Error | undefined;
+  #exitPromise: Promise<void> | undefined;
+
   /**
    * Creates a new Mosquitto manager.
    * @param port - Port for the plain MQTT listener (default: 1883)
    * @param brokerBindAddress - Optional bind address for the listeners
    */
-  constructor(
-    public port: number = 1883,
-    public brokerBindAddress: string = "",
-  ) {
+  constructor(port = 1883, brokerBindAddress = "") {
+    this.port = port;
+    this.brokerBindAddress = brokerBindAddress;
+    this.#tempDir = mkdtempSync(join(tmpdir(), "ts-zeug-mosquitto-"));
+    this.#configFilename = join(this.#tempDir, "mosquitto.conf");
   }
 
   /** Stops the broker if it is running. */
   async [Symbol.asyncDispose]() {
     await this.stop();
+    this.#cleanupTempDir();
   }
 
-  async #writeMosquittoConfig() {
+  #writeMosquittoConfig() {
     const config = `persistent_client_expiration 1d
 set_tcp_nodelay true
 max_packet_size 16777216
@@ -49,46 +107,87 @@ protocol mqtt
 listener ${this.port + 1} ${this.brokerBindAddress}
 protocol websockets
 `;
-    await Deno.writeTextFile(this.#configFilename, config);
+    writeFileSync(this.#configFilename, config);
   }
 
   #startProcess() {
-    const command = new Deno.Command("mosquitto", {
-      args: [
-        "-c",
-        this.#configFilename,
-      ],
-      stdin: "piped",
-      stdout: "piped",
+    this.#startError = undefined;
+    const child = spawn(
+      findMosquitto() ?? "mosquitto",
+      ["-c", this.#configFilename],
+      {
+        stdio: ["pipe", "pipe", "inherit"],
+      },
+    );
+    this.#child = child;
+    this.#exitPromise = new Promise<void>((resolve) => {
+      child.once("exit", () => {
+        resolve();
+      });
     });
-    this.#child = command.spawn();
+    // Without a listener Node treats a missing or non-executable binary as an
+    // unhandled "error" event and terminates the whole process.
+    child.once("error", (error) => {
+      this.#startError = error;
+    });
   }
 
   /** Writes the generated configuration and spawns the mosquitto process. */
-  async start() {
+  start() {
     if (this.#child) {
       throw new Error("mosquitto was already started");
     }
 
-    await this.#writeMosquittoConfig();
+    this.#writeMosquittoConfig();
     this.#startProcess();
   }
 
   /** Terminates the broker process and waits for it to exit. */
   async stop() {
-    if (this.#child) {
-      await this.#child.stdout.cancel();
-      await this.#child.stdin.close();
+    const child = this.#child;
+    if (child) {
       try {
-        this.#child.kill();
+        child.stdin?.end();
       } catch {
         // The process may already have exited.
       }
-      await this.#child.status;
+      try {
+        child.stdout?.destroy();
+      } catch {
+        // The process may already have exited.
+      }
+      try {
+        child.kill();
+      } catch {
+        // The process may already have exited.
+      }
+      await Promise.race([
+        this.#exitPromise ?? Promise.resolve(),
+        new Promise<void>((resolve) => {
+          setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            resolve();
+          }, 2_000);
+        }),
+      ]);
       this.#child = undefined;
+      this.#exitPromise = undefined;
+      const startError = this.#startError;
+      this.#startError = undefined;
+      if (startError !== undefined) throw startError;
     }
   }
 
-  #configFilename = Deno.makeTempFileSync({ suffix: ".conf" });
-  #child: Deno.ChildProcess | undefined;
+  /** Removes the generated temporary configuration directory. */
+  #cleanupTempDir() {
+    try {
+      rmSync(this.#tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
 }

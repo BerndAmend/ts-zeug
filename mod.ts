@@ -1,5 +1,6 @@
 /**
- * ts-zeug - A collection of TypeScript utilities for Deno.
+ * ts-zeug - A collection of TypeScript utilities for Node.js, Deno, Bun and
+ * the browser.
  *
  * @module
  * @license MIT

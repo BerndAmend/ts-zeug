@@ -73,7 +73,7 @@ export enum Property {
   Content_Type = 0x03, //	UTF-8 Encoded String	 	PUBLISH, Will Properties
   Response_Topic = 0x08, //	UTF-8 Encoded String	 	PUBLISH, Will Properties
   Correlation_Data = 0x09, //	Binary Data	 	PUBLISH, Will Properties
-  Subscription_Identifier = 0x0B, //	Variable Byte Integer	 	PUBLISH, SUBSCRIBE
+  Subscription_Identifier = 0x0b, //	Variable Byte Integer	 	PUBLISH, SUBSCRIBE
   Session_Expiry_Interval = 0x11, //	Four Byte Integer	 	CONNECT, CONNACK, DISCONNECT
   Assigned_Client_Identifier = 0x12, //	UTF-8 Encoded String	 	ConnAck
   Server_Keep_Alive = 0x13, //	Two Byte Integer	 	ConnAck
@@ -82,9 +82,9 @@ export enum Property {
   Request_Problem_Information = 0x17, //	Byte	 	CONNECT
   Will_Delay_Interval = 0x18, //	Four Byte Integer	 	Will Properties
   Request_Response_Information = 0x19, //	Byte	 	CONNECT
-  Response_Information = 0x1A, //	UTF-8 Encoded String	 	ConnAck
-  Server_Reference = 0x1C, //	UTF-8 Encoded String	 	ConnAck, DISCONNECT
-  Reason_String = 0x1F, //	UTF-8 Encoded String	 	ConnAck, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK, DISCONNECT, AUTH
+  Response_Information = 0x1a, //	UTF-8 Encoded String	 	ConnAck
+  Server_Reference = 0x1c, //	UTF-8 Encoded String	 	ConnAck, DISCONNECT
+  Reason_String = 0x1f, //	UTF-8 Encoded String	 	ConnAck, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK, DISCONNECT, AUTH
   Receive_Maximum = 0x21, //	Two Byte Integer	 	CONNECT, ConnAck
   Topic_Alias_Maximum = 0x22, //	Two Byte Integer	 	CONNECT, ConnAck
   Topic_Alias = 0x23, //	Two Byte Integer	 	PUBLISH
@@ -94,7 +94,7 @@ export enum Property {
   Maximum_Packet_Size = 0x27, //	Four Byte Integer	 	CONNECT, ConnAck
   Wildcard_Subscription_Available = 0x28, //	Byte	 	ConnAck
   Subscription_Identifier_Available = 0x29, //	Byte	 	ConnAck
-  Shared_Subscription_Available = 0x2A, //	Byte	 	ConnAck
+  Shared_Subscription_Available = 0x2a, //	Byte	 	ConnAck
 }
 
 /**
@@ -112,17 +112,17 @@ export enum ConnectReasonCode {
   Not_authorized = 0x87,
   Server_unavailable = 0x88,
   Server_busy = 0x89,
-  Banned = 0x8A,
-  Bad_authentication_method = 0x8C,
+  Banned = 0x8a,
+  Bad_authentication_method = 0x8c,
   Topic_Name_invalid = 0x90,
   Packet_too_large = 0x95,
   Quota_exceeded = 0x97,
   Payload_format_invalid = 0x99,
-  Retain_not_supported = 0x9A,
-  QoS_not_supported = 0x9B,
-  Use_another_server = 0x9C,
-  Server_moved = 0x9D,
-  Connection_rate_exceeded = 0x9F,
+  Retain_not_supported = 0x9a,
+  QoS_not_supported = 0x9b,
+  Use_another_server = 0x9c,
+  Server_moved = 0x9d,
+  Connection_rate_exceeded = 0x9f,
 }
 
 /**
@@ -181,12 +181,12 @@ export enum SubAckReasonCode {
   Unspecified_error = 0x80,
   Implementation_specific_error = 0x83,
   Not_authorized = 0x87,
-  Topic_Filter_invalid = 0x8F,
+  Topic_Filter_invalid = 0x8f,
   Packet_Identifier_in_use = 0x91,
   Quota_exceeded = 0x97,
-  Shared_Subscriptions_not_supported = 0x9E,
-  Subscription_Identifiers_not_supported = 0xA1,
-  Wildcard_Subscriptions_not_supported = 0xA2,
+  Shared_Subscriptions_not_supported = 0x9e,
+  Subscription_Identifiers_not_supported = 0xa1,
+  Wildcard_Subscriptions_not_supported = 0xa2,
 }
 
 /**
@@ -198,7 +198,7 @@ export enum UnsubAckReasonCode {
   Unspecified_error = 0x80,
   Implementation_specific_error = 0x83,
   Not_authorized = 0x87,
-  Topic_Filter_invalid = 0x8F,
+  Topic_Filter_invalid = 0x8f,
   Packet_Identifier_in_use = 0x91,
 }
 
@@ -214,10 +214,10 @@ export enum DisconnectReasonCode {
   Implementation_specific_error = 0x83,
   Not_authorized = 0x87,
   Server_busy = 0x89,
-  Server_shutting_down = 0x8B,
-  Keep_Alive_timeout = 0x8D,
-  Session_taken_over = 0x8E,
-  Topic_Filter_invalid = 0x8F,
+  Server_shutting_down = 0x8b,
+  Keep_Alive_timeout = 0x8d,
+  Session_taken_over = 0x8e,
+  Topic_Filter_invalid = 0x8f,
   Topic_Name_invalid = 0x90,
   Receive_Maximum_exceeded = 0x93,
   Topic_Alias_invalid = 0x94,
@@ -226,15 +226,15 @@ export enum DisconnectReasonCode {
   Quota_exceeded = 0x97,
   Administrative_action = 0x98,
   Payload_format_invalid = 0x99,
-  Retain_not_supported = 0x9A,
-  QoS_not_supported = 0x9B,
-  Use_another_server = 0x9C,
-  Server_moved = 0x9D,
-  Shared_Subscriptions_not_supported = 0x9E,
-  Connection_rate_exceeded = 0x9F,
-  Maximum_connect_time = 0xA0,
-  Subscription_Identifiers_not_supported = 0xA1,
-  Wildcard_Subscriptions_not_supported = 0xA2,
+  Retain_not_supported = 0x9a,
+  QoS_not_supported = 0x9b,
+  Use_another_server = 0x9c,
+  Server_moved = 0x9d,
+  Shared_Subscriptions_not_supported = 0x9e,
+  Connection_rate_exceeded = 0x9f,
+  Maximum_connect_time = 0xa0,
+  Subscription_Identifiers_not_supported = 0xa1,
+  Wildcard_Subscriptions_not_supported = 0xa2,
 }
 
 /**
@@ -278,6 +278,49 @@ export type PacketIdentifier = Branded<number, "PacketIdentifier">;
 /** An MQTT user property key-value pair. */
 export type UserProperty = { key: string; value: string };
 
+const lengthCheckEncoder = /* @__PURE__ */ new TextEncoder();
+
+/**
+ * Rejects strings whose UTF-8 encoding exceeds the MQTT limit of 65535 bytes.
+ * Up to 21845 UTF-16 code units the encoded size is guaranteed to fit (at most
+ * three bytes per code unit), so the common short-topic path stays allocation
+ * free.
+ */
+function checkEncodedLength(kind: string, input: string): void {
+  if (
+    input.length > 65535 ||
+    (input.length > 21_845 && lengthCheckEncoder.encode(input).length > 65535)
+  ) {
+    throw new Error(
+      `Invalid ${kind}: UTF-8 encoded length exceeds 65535 bytes input '${input.slice(0, 64)}…'`,
+    );
+  }
+}
+
+const unpairedSurrogate =
+  /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/;
+
+/**
+ * Validates a string used in an MQTT UTF-8 Encoded String field.
+ * @param kind - Field name for error messages
+ * @param input - The string to validate
+ * @throws If the encoded length exceeds 65535 bytes, it contains U+0000, or
+ *         it contains an unpaired UTF-16 surrogate
+ */
+export function assertValidMqttString(kind: string, input: string): void {
+  checkEncodedLength(kind, input);
+  if (input.includes("\u0000")) {
+    throw new Error(
+      `Invalid ${kind}: cannot contain the null character input '${input}'`,
+    );
+  }
+  if (unpairedSurrogate.test(input)) {
+    throw new Error(
+      `Invalid ${kind}: cannot contain an unpaired surrogate input '${input}'`,
+    );
+  }
+}
+
 /**
  * Validates and casts a string to an MQTT Topic.
  * @param input - The topic string to validate
@@ -288,20 +331,12 @@ export function asTopic(input: string): Topic {
   if (input === "") {
     throw new Error(`Invalid Topic: cannot be empty`);
   }
-  if (input.includes("\u0000")) {
-    throw new Error(
-      `Invalid Topic: cannot contain the null character input '${input}'`,
-    );
-  }
+  assertValidMqttString("Topic", input);
   if (input.includes("#")) {
-    throw new Error(
-      `Invalid Topic: cannot contain '#' input '${input}'`,
-    );
+    throw new Error(`Invalid Topic: cannot contain '#' input '${input}'`);
   }
   if (input.includes("+")) {
-    throw new Error(
-      `Invalid Topic: cannot contain '+' input '${input}'`,
-    );
+    throw new Error(`Invalid Topic: cannot contain '+' input '${input}'`);
   }
 
   return input as Topic;
@@ -317,15 +352,33 @@ export function asTopicFilter(input: string): TopicFilter {
   if (input === "") {
     throw new Error(`Invalid TopicFilter: cannot be empty`);
   }
-  if (input.includes("\u0000")) {
-    throw new Error(
-      `Invalid TopicFilter: cannot contain the null character input '${input}'`,
-    );
+  assertValidMqttString("TopicFilter", input);
+
+  // [MQTT-4.8.2-1/2] Shared subscriptions use
+  // `$share/{ShareName}/{filter}`. The share name must be non-empty and must
+  // not contain wildcards or another slash.
+  if (input.startsWith("$share/")) {
+    const rest = input.slice("$share/".length);
+    const slash = rest.indexOf("/");
+    const shareName = slash === -1 ? "" : rest.slice(0, slash);
+    const filter = slash === -1 ? "" : rest.slice(slash + 1);
+    if (
+      shareName === "" ||
+      shareName.includes("+") ||
+      shareName.includes("#") ||
+      filter === "" ||
+      filter.startsWith("$share/")
+    ) {
+      throw new Error(
+        `Invalid TopicFilter: invalid shared subscription input '${input}'`,
+      );
+    }
   }
 
   const levels = input.split("/");
   for (let i = 0; i < levels.length; ++i) {
-    const level = levels[i]!;
+    const level = levels[i];
+    if (level === undefined) continue;
     if (level === "#") {
       if (i !== levels.length - 1) {
         throw new Error(
@@ -351,20 +404,15 @@ export function asTopicFilter(input: string): TopicFilter {
  * This implementation forbids these characters to ensure the ClientIDs can be used as part of a topic.
  */
 export function asClientID(input: string): ClientID {
+  assertValidMqttString("ClientID", input);
   if (input.includes("#")) {
-    throw new Error(
-      `Invalid ClientID: cannot contain '#' input '${input}'`,
-    );
+    throw new Error(`Invalid ClientID: cannot contain '#' input '${input}'`);
   }
   if (input.includes("+")) {
-    throw new Error(
-      `Invalid ClientID: cannot contain '+' input '${input}'`,
-    );
+    throw new Error(`Invalid ClientID: cannot contain '+' input '${input}'`);
   }
   if (input.includes("/")) {
-    throw new Error(
-      `Invalid ClientID: cannot contain '/' input '${input}'`,
-    );
+    throw new Error(`Invalid ClientID: cannot contain '/' input '${input}'`);
   }
   return input as ClientID;
 }
@@ -427,14 +475,16 @@ export type ConnectPacket = {
   clean_start?: boolean; // 3.1.2.4
   client_id?: ClientID; // 3.1.3.1
   username?: string; // 3.1.2.8, 3.1.3.5
-  password?: string; // 3.1.2.9, 3.1.3.6
+  password?: string | Uint8Array; // 3.1.2.9, 3.1.3.6
   keepalive?: Seconds; // 3.1.2.10
-  will?: { // 3.1.2.5
+  will?: {
+    // 3.1.2.5
     qos?: QoS; // 3.1.2.6 defaults to QoS.At_most_once_delivery
     retain?: boolean; // 3.1.2.7 defaults to false
     topic: Topic; // 3.1.3.3
     payload?: DataReader | Uint8Array | string; // 3.1.3.4
-    properties?: { // 3.1.3.2
+    properties?: {
+      // 3.1.3.2
       will_delay_interval?: Seconds; // 3.1.3.2.2
       /**
        * 3.1.3.2.3 automatically determined by the type of the payload
@@ -589,7 +639,8 @@ export enum RetainHandling {
 export type SubscribePacket = {
   type: ControlPacketType.Subscribe;
   packet_identifier: PacketIdentifier; // 3.8.2
-  subscriptions: { // 3.8.3.1
+  subscriptions: {
+    // 3.8.3.1
     topic: TopicFilter;
     qos?: QoS; // defaults to QoS.At_most_once_delivery
     no_local?: boolean;

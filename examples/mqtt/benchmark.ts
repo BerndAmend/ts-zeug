@@ -1,25 +1,27 @@
 /**
  * MQTT 5.0 Broker Benchmark
  *
- * Publishes and subscribes on the same connection. Each outgoing message
+ * Publishes and subscribes at QoS 0 on the same connection. Each outgoing message
  * carries its send-timestamp in the payload. On receive, the timestamp is
  * extracted to compute per-message round-trip latency.
  *
- * Usage:
+ * Usage (requires a runtime that compiles TypeScript enums, e.g. Deno or Bun):
  *   deno run --allow-net examples/mqtt/benchmark.ts
- *   deno run --allow-net examples/mqtt/benchmark.ts --max-inflight 100
+ *   bun examples/mqtt/benchmark.ts --max-inflight 100
  *
  * @license MIT
  * @copyright 2026 Bernd Amend
  */
-import { parseArgs } from "@std/cli/parse-args";
+import { parseArgs } from "node:util";
+import { DataReader, deadline } from "../../helper/mod.ts";
 import {
   asClientID,
   asTopic,
   asTopicFilter,
   Client,
   ControlPacketType,
-  QoS,
+  ConnectReasonCode,
+  CustomPacketType,
 } from "../../mqtt/mod.ts";
 import type { Milliseconds } from "../../mqtt/packets.ts";
 
@@ -30,12 +32,12 @@ import type { Milliseconds } from "../../mqtt/packets.ts";
 function pct(sorted: number[], p: number): number {
   const n = sorted.length;
   if (n === 0) return 0;
-  if (n === 1) return sorted[0]!;
+  if (n === 1) return sorted[0] ?? 0;
   const pos = (p / 100) * (n - 1);
   const lo = Math.floor(pos);
   const hi = Math.min(lo + 1, n - 1);
   const frac = pos - lo;
-  return sorted[lo]! * (1 - frac) + sorted[hi]! * frac;
+  return (sorted[lo] ?? 0) * (1 - frac) + (sorted[hi] ?? 0) * frac;
 }
 
 function fmtBytes(b: number): string {
@@ -68,19 +70,21 @@ function stats(arr: number[]) {
 }
 
 // ---------------------------------------------------------------------------
-// Payload encoding: first 15 bytes = timestamp as "XXXXXXXXX.XXXXXX"
-// Timestamp format: seconds.microseconds (15 chars, zero-padded)
+// Payload encoding: first 16 bytes = timestamp as "XXXXXXXXX.XXXXXX"
+// Timestamp format: seconds.microseconds (16 chars, zero-padded)
 // ---------------------------------------------------------------------------
 
-const TS_LEN = 15;
+const TS_LEN = 16;
 
-/** Encode performance.now() as a 15-char string, embed at the start of payload. */
-function encodePayload(size: number, ts: number): string {
-  const sec = Math.floor(ts / 1000).toString().padStart(9, "0");
-  const us = Math.floor((ts % 1000) * 1000).toString().padStart(6, "0");
-  const stamp = sec + "." + us;
-  const pad = size - TS_LEN;
-  return pad > 0 ? stamp + "x".repeat(pad) : stamp.slice(0, size);
+/** Encode performance.now() as a 16-character timestamp followed by padding. */
+function encodePayload(ts: number, padding: string): string {
+  const sec = Math.floor(ts / 1000)
+    .toString()
+    .padStart(9, "0");
+  const us = Math.floor((ts % 1000) * 1000)
+    .toString()
+    .padStart(6, "0");
+  return sec + "." + us + padding;
 }
 
 /** Extract send timestamp from a received payload string. Returns 0 on failure. */
@@ -102,99 +106,130 @@ async function run(
   broker: string,
   payloadSize: number,
   durationSec: number,
-  qos: QoS,
   maxInflight: number,
 ) {
-  const topic = `b/${crypto.randomUUID().slice(0, 6)}`;
-  const client = new Client(broker, {
-    client_id: asClientID(`b-${crypto.randomUUID().slice(0, 6)}`),
-  }, { reconnectTime: 100 as Milliseconds });
-
-  // Wait for ConnAck
+  const topic = asTopic(`b/${crypto.randomUUID().slice(0, 6)}`);
+  const padding = "x".repeat(Math.max(payloadSize - TS_LEN, 0));
+  const decoder = new TextDecoder();
+  const client = new Client(
+    broker,
+    {
+      client_id: asClientID(`b-${crypto.randomUUID().slice(0, 6)}`),
+    },
+    { reconnectTime: 100 as Milliseconds },
+  );
   const reader = client.readable.getReader();
-  const dl = Date.now() + 10_000;
-  while (Date.now() < dl) {
-    const { done, value } = await reader.read();
-    if (done) throw new Error("conn closed before ConnAck");
-    if (!value) continue;
-    if (value.type === ControlPacketType.ConnAck) break;
-    if ((value as { type: number }).type >= 100) {
-      await new Promise((r) => setTimeout(r, 200));
-    }
-  }
-
-  // Subscribe
-  await client.subscribe({
-    subscriptions: [{ topic: asTopicFilter(topic), qos }],
-  });
-
-  // Shared state
   const latencies: number[] = [];
-  const sendTimes: number[] = [];
   const recvTimes: number[] = [];
+  let sent = 0;
   let inflight = 0;
-  let stop = false;
+  let stopped = false;
+  const isStopped = () => stopped;
+  let wakeSender: (() => void) | undefined;
+  let stopTimer: ReturnType<typeof setTimeout> | undefined;
 
-  // Receive loop
-  const recvDone = (async () => {
-    while (!stop || inflight > 0) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (value.type === ControlPacketType.Publish) {
-        const recv = performance.now();
-        const payload = typeof value.payload === "string"
-          ? value.payload
-          : value.payload instanceof Uint8Array
-          ? new TextDecoder().decode(value.payload)
-          : "";
-        const send = decodeTimestamp(payload);
-        if (send > 0) {
-          latencies.push(recv - send);
-          recvTimes.push(recv);
-        }
-        inflight--;
-      }
-    }
-  })();
-
-  // Publish loop
-  const end = performance.now() + durationSec * 1000;
-  while (performance.now() < end) {
-    if (maxInflight > 0) {
-      while (inflight >= maxInflight) await 0;
-    }
-    const ts = performance.now();
-    inflight++;
+  const wake = () => {
+    wakeSender?.();
+    wakeSender = undefined;
+  };
+  const receivedOrFailed = () => {
+    inflight--;
+    if (inflight < maxInflight) wake();
+  };
+  const send = async (timestamp: number) => {
     try {
-      await client.publish(
-        {
-          topic: asTopic(topic),
-          payload: encodePayload(Math.max(payloadSize, TS_LEN), ts),
-          qos,
-        } as Parameters<Client["publish"]>[0],
-      );
-      sendTimes.push(ts);
+      await client.publish({
+        topic,
+        payload: encodePayload(timestamp, padding),
+      });
+      sent++;
     } catch {
-      inflight--;
+      receivedOrFailed();
     }
-  }
+  };
+  const receive = async () => {
+    while (!isStopped() || inflight > 0) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      if (value.type !== ControlPacketType.Publish) continue;
+      const now = performance.now();
+      const payload = value.payload;
+      const bytes =
+        payload instanceof DataReader ? payload.asUint8Array() : payload;
+      const stamp =
+        typeof bytes === "string"
+          ? bytes
+          : decoder.decode(bytes?.subarray(0, TS_LEN));
+      const timestamp = decodeTimestamp(stamp);
+      if (timestamp > 0) {
+        latencies.push(now - timestamp);
+        recvTimes.push(now);
+      }
+      receivedOrFailed();
+    }
+  };
 
-  stop = true;
-  await recvDone.catch(() => {});
-  reader.releaseLock();
-  await client.close().catch(() => {});
+  try {
+    const connectBy = Date.now() + 10_000;
+    while (true) {
+      const { done, value } = await deadline(
+        reader.read(),
+        connectBy - Date.now(),
+      );
+      if (done || value.type === CustomPacketType.ConnectionRefused) {
+        throw new Error("The broker closed or refused the connection");
+      }
+      if (
+        value.type === ControlPacketType.ConnAck &&
+        value.connect_reason_code === ConnectReasonCode.Success
+      )
+        break;
+    }
+    await deadline(
+      client.subscribe({
+        subscriptions: [{ topic: asTopicFilter(topic) }],
+      }),
+      10_000,
+    );
+    const recvDone = receive().catch(() => undefined);
+    const end = performance.now() + durationSec * 1000;
+    stopTimer = setTimeout(() => {
+      stopped = true;
+      wake();
+    }, durationSec * 1000);
+    while (!isStopped() && performance.now() < end) {
+      if (maxInflight > 0 && inflight >= maxInflight) {
+        await new Promise<void>((resolve) => {
+          wakeSender = resolve;
+        });
+        continue;
+      }
+      inflight++;
+      await deadline(
+        send(performance.now()),
+        Math.max(1, end - performance.now()),
+      ).catch(() => undefined);
+    }
+    stopped = true;
+    await deadline(recvDone, 2000).catch(() => undefined);
+  } finally {
+    clearTimeout(stopTimer);
+    await client.close().catch(() => undefined);
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
 
   // Compute stats
   const lStats = stats(latencies);
-  const wall = recvTimes.length >= 2
-    ? recvTimes[recvTimes.length - 1]! - recvTimes[0]!
-    : 0;
+  const wall =
+    recvTimes.length >= 2
+      ? (recvTimes[recvTimes.length - 1] ?? 0) - (recvTimes[0] ?? 0)
+      : 0;
 
   const rates: number[] = [];
   const tputs: number[] = [];
   for (let i = 1; i < recvTimes.length; i++) {
-    const dt = recvTimes[i]! - recvTimes[i - 1]!;
+    const dt = (recvTimes[i] ?? 0) - (recvTimes[i - 1] ?? 0);
     if (dt > 0) {
       rates.push(1 / (dt / 1000));
       tputs.push(payloadSize / (dt / 1000));
@@ -203,13 +238,12 @@ async function run(
   const rStats = stats(rates);
   const tpStats = stats(tputs);
   const overallRate = wall > 0 ? recvTimes.length / (wall / 1000) : 0;
-  const overallTput = wall > 0
-    ? (recvTimes.length * payloadSize) / (wall / 1000)
-    : 0;
+  const overallTput =
+    wall > 0 ? (recvTimes.length * payloadSize) / (wall / 1000) : 0;
 
   return {
     size: payloadSize,
-    sent: sendTimes.length,
+    sent,
     recv: latencies.length,
     msgsPerSec: {
       q5: rStats.q5,
@@ -232,14 +266,14 @@ async function run(
 // ---------------------------------------------------------------------------
 
 if (import.meta.main) {
-  const args = parseArgs(Deno.args, {
-    string: ["broker", "sizes", "duration", "qos", "max-inflight"],
-    boolean: ["help"],
-    alias: { broker: "b", help: "h", duration: "d" },
-    default: {
-      broker: "mqtt://localhost:1883",
-      duration: "20",
-      "max-inflight": "0",
+  const { values: args } = parseArgs({
+    args: process.argv.slice(2),
+    options: {
+      broker: { type: "string", short: "b", default: "mqtt://localhost:1883" },
+      sizes: { type: "string" },
+      duration: { type: "string", short: "d", default: "20" },
+      "max-inflight": { type: "string", default: "0" },
+      help: { type: "boolean", short: "h", default: false },
     },
   });
 
@@ -248,36 +282,23 @@ if (import.meta.main) {
   -b, --broker <url>    Broker URL (default: mqtt://localhost:1883)
   -d, --duration <s>    Measurement duration per size (default: 20)
   --max-inflight <n>    Max inflight messages (default: 0 = unlimited)
-  --sizes <list>        Comma-separated payload sizes (default: 10..256M)
-  --qos <0|1>           QoS level (default: 0)`);
-    Deno.exit(0);
+  --sizes <list>        Comma-separated payload sizes (default: 10..256M)`);
+    process.exit(0);
   }
 
   const broker: string = args.broker;
   const dur = Math.max(1, parseInt(args.duration));
   const inflight = Math.max(0, parseInt(args["max-inflight"]));
-  const qos = (parseInt(args.qos ?? "0") || 0) as QoS;
-
   const defaults = [
-    10,
-    100,
-    1_000,
-    10_000,
-    100_000,
-    1_000_000,
-    4_000_000,
-    16_000_000,
-    32_000_000,
-    64_000_000,
-    128_000_000,
-    256_000_000,
+    10, 100, 1_000, 10_000, 100_000, 1_000_000, 4_000_000, 16_000_000,
+    32_000_000, 64_000_000, 128_000_000, 256_000_000,
   ];
   const sizes: number[] = args.sizes
     ? args.sizes.split(",").map((s: string) => parseInt(s.trim()))
     : defaults;
 
   console.log(
-    `Benchmark: ${broker}  |  ${dur}s/size  |  QoS ${qos}  |  inflight=${
+    `Benchmark: ${broker}  |  ${dur}s/size  |  QoS 0  |  inflight=${
       inflight || "∞"
     }`,
   );
@@ -294,30 +315,32 @@ if (import.meta.main) {
   for (const size of sizes) {
     // Ensure minimum size for timestamp header
     const effectiveSize = Math.max(size, TS_LEN);
-    const r = await run(broker, effectiveSize, dur, qos, inflight);
+    const r = await run(broker, effectiveSize, dur, inflight);
     const m = r.msgsPerSec;
     const t = r.throughputBps;
     const l = r.latencyMs;
 
-    const msgs = `${fmtNum(m.q5)}│${fmtNum(m.avg)}│${fmtNum(m.q95)}│${
-      fmtNum(m.q99)
-    }`;
-    const tput = `${fmtBytes(t.q5)}/s│${fmtBytes(t.avg)}/s│${
-      fmtBytes(t.q95)
-    }/s│${fmtBytes(t.q99)}/s`;
-    const lat = `${fmtLat(l.q5)}│${fmtLat(l.avg)}│${fmtLat(l.q95)}│${
-      fmtLat(l.q99)
-    }`;
+    const msgs = `${fmtNum(m.q5)}│${fmtNum(m.avg)}│${fmtNum(m.q95)}│${fmtNum(
+      m.q99,
+    )}`;
+    const tput = `${fmtBytes(t.q5)}/s│${fmtBytes(t.avg)}/s│${fmtBytes(
+      t.q95,
+    )}/s│${fmtBytes(t.q99)}/s`;
+    const lat = `${fmtLat(l.q5)}│${fmtLat(l.avg)}│${fmtLat(l.q95)}│${fmtLat(
+      l.q99,
+    )}`;
 
     console.log(
-      `│ ${fmtBytes(size).padEnd(10)} │ ${String(r.sent).padStart(4)}/${
-        String(r.recv).padEnd(4)
-      } │ ${msgs.padEnd(21)} │ ${tput.padEnd(27)} │ ${lat.padEnd(28)} │`,
+      `│ ${fmtBytes(size).padEnd(10)} │ ${String(r.sent).padStart(4)}/${String(
+        r.recv,
+      ).padEnd(
+        4,
+      )} │ ${msgs.padEnd(21)} │ ${tput.padEnd(27)} │ ${lat.padEnd(28)} │`,
     );
   }
 
   console.log(
     "└────────────┴───────────┴───────────────────────┴─────────────────────────────┴──────────────────────────────┘",
   );
-  Deno.exit(0);
+  process.exit(0);
 }

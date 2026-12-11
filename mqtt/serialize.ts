@@ -8,6 +8,8 @@
 import { DataReader, DataWriter } from "../helper/mod.ts";
 import {
   type AllPacket,
+  asTopic,
+  assertValidMqttString,
   type AuthPacket,
   AuthReasonCode,
   type ConnAckPacket,
@@ -39,6 +41,38 @@ import {
 } from "./packets.ts";
 
 /**
+ * Thrown when a serialized MQTT packet exceeds the configured
+ * `maximum_packet_size` of the {@link Writer}.
+ */
+export class PacketSizeExceededError extends Error {
+  constructor(totalSize: number, maximumPacketSize: number) {
+    super(
+      `Message size is too large: ${totalSize} bytes, the maximum_packet_size is set to ${maximumPacketSize} bytes`,
+    );
+    this.name = "PacketSizeExceededError";
+  }
+}
+
+/**
+ * Throws unless `value` is an integer in the inclusive range [min, max].
+ * MQTT encodes many fields with fixed-width integers and JavaScript's
+ * DataView setters silently wrap out-of-range values, so explicit checks are
+ * required to avoid emitting malformed packets.
+ */
+function checkInteger(
+  name: string,
+  value: number,
+  min: number,
+  max: number,
+): void {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(
+      `Invalid ${name}: ${value}, must be an integer between ${min} and ${max}`,
+    );
+  }
+}
+
+/**
  * MQTT packet writer extending DataWriter with MQTT-specific encoding methods.
  * Handles variable byte integers, UTF-8 strings, properties, and message framing.
  */
@@ -49,13 +83,14 @@ export class Writer extends DataWriter {
    * @param options.bufferSize - Initial buffer size in bytes (default: 2048)
    * @param options.automaticallyExtendBuffer - Whether to grow buffer automatically (default: true)
    */
-  constructor(
-    options: { bufferSize: number; automaticallyExtendBuffer: boolean } = {
-      bufferSize: 2048,
-      automaticallyExtendBuffer: true,
-    },
-  ) {
-    super(options);
+  constructor(options?: {
+    bufferSize?: number;
+    automaticallyExtendBuffer?: boolean;
+  }) {
+    super({
+      bufferSize: options?.bufferSize ?? 2048,
+      automaticallyExtendBuffer: options?.automaticallyExtendBuffer ?? true,
+    });
     this.pos = maxFixedHeaderSize;
   }
 
@@ -65,10 +100,16 @@ export class Writer extends DataWriter {
    * @returns Length in bytes (1-4)
    */
   lengthVariableByteInteger(n: number): number {
-    if (n === 0) {
+    if (n < 128) {
       return 1;
     }
-    return Math.ceil((32 - Math.clz32(n)) / 7);
+    if (n < 16_384) {
+      return 2;
+    }
+    if (n < 2_097_152) {
+      return 3;
+    }
+    return 4;
   }
 
   /**
@@ -76,17 +117,12 @@ export class Writer extends DataWriter {
    * @param num - Integer value (0 to 268,435,455)
    */
   addVariableByteInteger(num: number) {
-    do {
-      let encodedByte = num % 128;
-      num = Math.floor(num / 128);
-
-      // if there are more data to encode, set the top bit of this byte
-      if (num > 0) {
-        encodedByte = encodedByte | 128;
-      }
-
-      this.addUint8(encodedByte);
-    } while (num > 0);
+    checkInteger("variable byte integer", num, 0, 268_435_455);
+    while (num >= 128) {
+      this.addUint8((num & 0x7f) | 0x80);
+      num >>>= 7;
+    }
+    this.addUint8(num);
   }
 
   /**
@@ -111,28 +147,37 @@ export class Writer extends DataWriter {
    * @param str - String to write
    */
   addUTF8String(str: string) {
-    if (this.automaticallyExtendBuffer) {
-      // A UTF-16 code unit encodes to at most 3 UTF-8 bytes, plus the
-      // 2-byte length prefix. The buffer may end up too big.
-      this.ensureBufferSize(str.length * 3 + 2);
+    if (str.length === 0) {
+      // Common case for alias-only PUBLISH packets.
+      this.ensureBufferSize(2);
+      this.addUint16(0);
+      return;
     }
-    const lengthPos = this.pos;
-    this.addUint16(0);
-    const { read, written } = this.#textEncoder.encodeInto(
-      str,
-      this.bytes.subarray(this.pos),
-    );
-    if (read !== str.length) {
-      throw new Error("Couldn't write the entire string");
-    }
-    if (written > 65535) {
+    assertValidMqttString("string", str);
+    const bytes = this.#encodeToScratch(str);
+    if (bytes.byteLength > 65535) {
       throw new Error(
-        `UTF-8 encoded string exceeds the 65535 byte limit: ${written}`,
+        `UTF-8 encoded string exceeds the 65535 byte limit: ${bytes.byteLength}`,
       );
     }
-    this.pos = lengthPos;
-    this.addUint16(written);
-    this.pos += written;
+    this.ensureBufferSize(2 + bytes.byteLength);
+    this.addUint16(bytes.byteLength);
+    this.addArray(bytes);
+  }
+
+  /**
+   * Encodes a string as UTF-8 without adding a length prefix.
+   *
+   * Short strings are encoded into a reusable scratch buffer. Long strings
+   * (e.g. large PUBLISH payloads) are encoded into a fresh, exactly sized
+   * buffer so the writer does not permanently retain several times the
+   * payload size.
+   */
+  encodeString(str: string): Uint8Array {
+    if (str.length <= 65_536) {
+      return this.#encodeToScratch(str);
+    }
+    return this.#textEncoder.encode(str);
   }
 
   /**
@@ -141,18 +186,22 @@ export class Writer extends DataWriter {
    * @returns Number of bytes written
    */
   addString(str: string): number {
-    if (this.automaticallyExtendBuffer) {
-      this.ensureBufferSize(str.length * 3); // the buffer may be to big
+    const bytes = this.encodeString(str);
+    this.addArray(bytes);
+    return bytes.byteLength;
+  }
+
+  /** Encodes a string into the reusable scratch buffer. */
+  #encodeToScratch(str: string): Uint8Array {
+    const maxLength = str.length * 3;
+    if (this.#scratch.length < maxLength) {
+      this.#scratch = new Uint8Array(maxLength);
     }
-    const { read, written } = this.#textEncoder.encodeInto(
-      str,
-      this.bytes.subarray(this.pos),
-    );
+    const { read, written } = this.#textEncoder.encodeInto(str, this.#scratch);
     if (read !== str.length) {
       throw new Error("Couldn't write the entire string");
     }
-    this.pos += written;
-    return written;
+    return this.#scratch.subarray(0, written);
   }
 
   /**
@@ -191,15 +240,34 @@ export class Writer extends DataWriter {
     prop: T | undefined,
     f: (tw: Writer, p: T | undefined) => void,
   ) {
-    this.#internalWriter ??= new Writer({
-      bufferSize: 2048,
-      automaticallyExtendBuffer: true,
-    });
-    this.#internalWriter.reset();
-    f(this.#internalWriter, prop);
-    const serializedProperties = this.#internalWriter.getBufferView();
-    this.addVariableByteInteger(serializedProperties.length);
-    this.addArray(serializedProperties);
+    const lengthPosition = this.pos;
+    // Most property sections need only one length byte and can stay in place.
+    this.addUint8(0);
+    const propertyStart = this.pos;
+    try {
+      f(this, prop);
+      const length = this.pos - propertyStart;
+      checkInteger("property length", length, 0, 268_435_455);
+      const extraBytes = this.lengthVariableByteInteger(length) - 1;
+      if (extraBytes > 0) {
+        this.ensureBufferSize(extraBytes);
+        if (this.pos + extraBytes > this.bytes.length) {
+          throw new RangeError("Not enough space for the property length");
+        }
+        this.bytes.copyWithin(
+          propertyStart + extraBytes,
+          propertyStart,
+          this.pos,
+        );
+      }
+      const end = this.pos + extraBytes;
+      this.pos = lengthPosition;
+      this.addVariableByteInteger(length);
+      this.pos = end;
+    } catch (error) {
+      this.pos = lengthPosition;
+      throw error;
+    }
   }
 
   /** Resets the writer position to begin a new message. */
@@ -214,10 +282,7 @@ export class Writer extends DataWriter {
    * @returns Complete MQTT packet as Uint8Array
    * @throws If flags exceed 4 bits or message exceeds maximum packet size
    */
-  finalizeMessage(
-    type: ControlPacketType,
-    flags: number,
-  ): Uint8Array {
+  finalizeMessage(type: ControlPacketType, flags: number): Uint8Array {
     if (flags > 0xf) {
       throw new Error("flags only allows setting up to 4 bits");
     }
@@ -226,19 +291,56 @@ export class Writer extends DataWriter {
 
     // maximum_packet_size is the total number of bytes in the Control Packet,
     // including the fixed header (1 byte type/flags + remaining length bytes).
-    const totalSize = size + 1 + this.lengthVariableByteInteger(size);
+    const lengthSize = this.lengthVariableByteInteger(size);
+    const totalSize = size + 1 + lengthSize;
     if (totalSize > this.#maximumPacketSize) {
-      throw new Error(
-        `Message size is too large: ${totalSize} bytes, the maximum_packet_size is set to ${this.#maximumPacketSize} bytes`,
-      );
+      throw new PacketSizeExceededError(totalSize, this.#maximumPacketSize);
     }
 
-    const start = maxFixedHeaderSize - 1 - this.lengthVariableByteInteger(size);
+    const start = maxFixedHeaderSize - 1 - lengthSize;
     this.pos = start;
-    this.addUint8(type << 4 | flags);
+    this.addUint8((type << 4) | flags);
     this.addVariableByteInteger(size);
     this.pos = maxFixedHeaderSize;
     return this.getCopy(start, endPos);
+  }
+
+  /**
+   * Finalizes a message whose payload is appended from an external buffer.
+   * The writer buffer must contain the reserved fixed header gap and the
+   * variable header. Unlike {@link finalizeMessage} this avoids copying the
+   * payload into the writer buffer first, so large PUBLISH packets are copied
+   * only once.
+   */
+  finalizeMessageWithPayload(
+    type: ControlPacketType,
+    flags: number,
+    payload: Uint8Array,
+  ): Uint8Array {
+    if (flags > 0xf) {
+      throw new Error("flags only allows setting up to 4 bits");
+    }
+    const prefixEnd = this.pos;
+    const prefixLength = prefixEnd - maxFixedHeaderSize;
+    const size = prefixLength + payload.byteLength;
+    const lengthSize = this.lengthVariableByteInteger(size);
+    const totalSize = 1 + lengthSize + size;
+    if (totalSize > this.#maximumPacketSize) {
+      throw new PacketSizeExceededError(totalSize, this.#maximumPacketSize);
+    }
+
+    const result = new Uint8Array(totalSize);
+    result[0] = (type << 4) | flags;
+    let remaining = size;
+    let offset = 1;
+    while (remaining >= 128) {
+      result[offset++] = (remaining & 0x7f) | 0x80;
+      remaining >>>= 7;
+    }
+    result[offset++] = remaining;
+    result.set(this.bytes.subarray(maxFixedHeaderSize, prefixEnd), offset);
+    result.set(payload, offset + prefixLength);
+    return result;
   }
 
   /** Gets the maximum allowed packet size. */
@@ -256,7 +358,7 @@ export class Writer extends DataWriter {
       this.#maximumPacketSize = 268_435_455;
       return;
     }
-    if (value < 0 || value > 268_435_455) {
+    if (!Number.isInteger(value) || value < 0 || value > 268_435_455) {
       throw new Error(
         `Invalid maximum packet size: ${value}, must be between 0 and 268_435_455`,
       );
@@ -265,7 +367,8 @@ export class Writer extends DataWriter {
   }
 
   #textEncoder = new TextEncoder();
-  #internalWriter: Writer | undefined;
+  /** Reusable buffer for short strings (topics, property values, …). */
+  #scratch = new Uint8Array(0);
   #maximumPacketSize = 268_435_455; //
 }
 
@@ -273,11 +376,12 @@ export class Writer extends DataWriter {
  * Helper type to omit the packet type field, making it optional.
  * @template T - The packet type
  */
-export type OmitPacketType<T extends { type: ControlPacketType }> =
-  & Omit<T, "type">
-  & {
-    type?: T["type"];
-  };
+export type OmitPacketType<T extends { type: ControlPacketType }> = Omit<
+  T,
+  "type"
+> & {
+  type?: T["type"];
+};
 
 /**
  * Makes a packet type readonly with an optional type field.
@@ -285,9 +389,7 @@ export type OmitPacketType<T extends { type: ControlPacketType }> =
  * @template T - The packet type
  */
 export type MakeSerializePacketType<T extends { type: ControlPacketType }> =
-  Readonly<
-    OmitPacketType<T>
-  >;
+  Readonly<OmitPacketType<T>>;
 
 /**
  * 3.1 Serializes a CONNECT packet.
@@ -303,39 +405,56 @@ export function serializeConnectPacket(
 
   // 3.1.2.9 If the User Name Flag is set to 0, the Password Flag MUST be set to 0.
   if (packet.password !== undefined && packet.username === undefined) {
-    throw new Error(
-      "password can only be set if the username is set",
-    );
+    throw new Error("password can only be set if the username is set");
   }
 
-  const connectFlags = (packet.username !== undefined ? 0b1000_0000 : 0) |
+  if (packet.will?.qos === QoS.Reserved) {
+    throw new Error("Will QoS 3 (Reserved) is not a valid QoS");
+  }
+
+  const connectFlags =
+    (packet.username !== undefined ? 0b1000_0000 : 0) |
     (packet.password !== undefined ? 0b0100_0000 : 0) |
     (packet.will?.retain ? 0b0010_0000 : 0) |
-    (packet.will?.qos ? (packet.will.qos << 3) : 0) |
+    ((packet.will?.qos ?? QoS.At_most_once_delivery) << 3) |
     (packet.will !== undefined ? 0b0000_0100 : 0) |
-    ((packet.clean_start === undefined || packet.clean_start === true)
-      ? 0b0000_0010
-      : 0);
+    (packet.clean_start === undefined || packet.clean_start ? 0b0000_0010 : 0);
   w.addUint8(connectFlags);
-  w.addUint16(packet.keepalive ?? 0);
+  const keepalive = packet.keepalive ?? 0;
+  checkInteger("keepalive", keepalive, 0, 65535);
+  w.addUint16(keepalive);
 
   w.addProperties(packet.properties, (tw: Writer, p) => {
     if (p?.session_expiry_interval !== undefined) {
+      checkInteger(
+        "session_expiry_interval",
+        p.session_expiry_interval,
+        0,
+        0xffff_ffff,
+      );
       tw.addUint8(Property.Session_Expiry_Interval);
       tw.addUint32(p.session_expiry_interval);
     }
 
-    if (p?.receive_maximum) {
+    if (p?.receive_maximum !== undefined) {
+      checkInteger("receive_maximum", p.receive_maximum, 1, 65535);
       tw.addUint8(Property.Receive_Maximum);
       tw.addUint16(p.receive_maximum);
     }
 
-    if (p?.maximum_packet_size) {
+    if (p?.maximum_packet_size !== undefined) {
+      checkInteger(
+        "maximum_packet_size",
+        p.maximum_packet_size,
+        1,
+        268_435_455,
+      );
       tw.addUint8(Property.Maximum_Packet_Size);
       tw.addUint32(p.maximum_packet_size);
     }
 
     if (p?.topic_alias_maximum !== undefined) {
+      checkInteger("topic_alias_maximum", p.topic_alias_maximum, 0, 65535);
       tw.addUint8(Property.Topic_Alias_Maximum);
       tw.addUint16(p.topic_alias_maximum);
     }
@@ -347,7 +466,7 @@ export function serializeConnectPacket(
 
     if (
       p?.request_problem_information !== undefined &&
-      p?.request_problem_information === false
+      !p.request_problem_information
     ) {
       tw.addUint8(Property.Request_Problem_Information);
       tw.addUint8(0);
@@ -361,7 +480,7 @@ export function serializeConnectPacket(
     }
 
     if (p?.authentication_data !== undefined) {
-      if (p?.authentication_method === undefined) {
+      if (p.authentication_method === undefined) {
         throw new Error(
           "authentication data can only be set if the authentication method is set",
         );
@@ -376,12 +495,22 @@ export function serializeConnectPacket(
   w.addUTF8String(packet.client_id ?? "");
 
   if (packet.will) {
-    w.addProperties(packet.will?.properties, (tw: Writer, p) => {
-      if (typeof packet.will?.payload === "string") {
+    w.addProperties(packet.will.properties, (tw: Writer, p) => {
+      const willPfi = p?.payload_format_indicator;
+      if (willPfi !== undefined) {
+        tw.addUint8(Property.Payload_Format_Indicator);
+        tw.addUint8(willPfi);
+      } else if (typeof packet.will?.payload === "string") {
         tw.addUint8(Property.Payload_Format_Indicator);
         tw.addUint8(PayloadFormatIndicator.UTF8);
       }
       if (p?.message_expiry_interval !== undefined) {
+        checkInteger(
+          "message_expiry_interval",
+          p.message_expiry_interval,
+          0,
+          0xffff_ffff,
+        );
         tw.addUint8(Property.Message_Expiry_Interval);
         tw.addUint32(p.message_expiry_interval);
       }
@@ -402,6 +531,12 @@ export function serializeConnectPacket(
       }
 
       if (p?.will_delay_interval !== undefined) {
+        checkInteger(
+          "will_delay_interval",
+          p.will_delay_interval,
+          0,
+          0xffff_ffff,
+        );
         tw.addUint8(Property.Will_Delay_Interval);
         tw.addUint32(p.will_delay_interval);
       }
@@ -413,7 +548,14 @@ export function serializeConnectPacket(
     if (packet.will.payload === undefined) {
       w.addUint16(0);
     } else if (typeof packet.will.payload === "string") {
-      w.addUTF8String(packet.will.payload);
+      if (
+        packet.will.properties?.payload_format_indicator ===
+        PayloadFormatIndicator.Binary
+      ) {
+        w.addBinaryData(w.encodeString(packet.will.payload));
+      } else {
+        w.addUTF8String(packet.will.payload);
+      }
     } else {
       w.addBinaryData(packet.will.payload);
     }
@@ -424,7 +566,13 @@ export function serializeConnectPacket(
   }
 
   if (packet.password !== undefined) {
-    w.addUTF8String(packet.password);
+    // MQTT defines the password as Binary Data. Strings are accepted and
+    // encoded as raw UTF-8 bytes without MQTT string character restrictions.
+    if (typeof packet.password === "string") {
+      w.addBinaryData(w.encodeString(packet.password));
+    } else {
+      w.addBinaryData(packet.password);
+    }
   }
 
   return w.finalizeMessage(ControlPacketType.Connect, 0);
@@ -449,21 +597,34 @@ export function serializeConnAckPacket(
     );
   }
   // 3.2.2.1 Connect Acknowledge Flags https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901077
-  w.addUint8((packet.session_present ?? false) ? 1 : 0);
-  w.addUint8(packet.connect_reason_code ?? ConnectReasonCode.Success);
+  const connectReason = packet.connect_reason_code ?? ConnectReasonCode.Success;
+  // [MQTT-3.2.2-2] Session Present must be 0 for a non-success reason code.
+  const sessionPresent =
+    connectReason === ConnectReasonCode.Success &&
+    (packet.session_present ?? false);
+  w.addUint8(sessionPresent ? 1 : 0);
+  w.addUint8(connectReason);
 
   w.addProperties(packet.properties, (tw: Writer, p) => {
     if (p?.session_expiry_interval !== undefined) {
+      checkInteger(
+        "session_expiry_interval",
+        p.session_expiry_interval,
+        0,
+        0xffff_ffff,
+      );
       tw.addUint8(Property.Session_Expiry_Interval);
       tw.addUint32(p.session_expiry_interval);
     }
 
-    if (p?.receive_maximum) {
+    if (p?.receive_maximum !== undefined) {
+      checkInteger("receive_maximum", p.receive_maximum, 1, 65535);
       tw.addUint8(Property.Receive_Maximum);
       tw.addUint16(p.receive_maximum);
     }
 
     if (p?.maximum_QoS !== undefined) {
+      checkInteger("maximum_QoS", p.maximum_QoS, 0, 1);
       tw.addUint8(Property.Maximum_QoS);
       tw.addUint8(p.maximum_QoS);
     }
@@ -473,7 +634,13 @@ export function serializeConnAckPacket(
       tw.addUint8(p.retain_available ? 1 : 0);
     }
 
-    if (p?.maximum_packet_size) {
+    if (p?.maximum_packet_size !== undefined) {
+      checkInteger(
+        "maximum_packet_size",
+        p.maximum_packet_size,
+        1,
+        268_435_455,
+      );
       tw.addUint8(Property.Maximum_Packet_Size);
       tw.addUint32(p.maximum_packet_size);
     }
@@ -484,6 +651,7 @@ export function serializeConnAckPacket(
     }
 
     if (p?.topic_alias_maximum !== undefined) {
+      checkInteger("topic_alias_maximum", p.topic_alias_maximum, 0, 65535);
       tw.addUint8(Property.Topic_Alias_Maximum);
       tw.addUint16(p.topic_alias_maximum);
     }
@@ -508,6 +676,7 @@ export function serializeConnAckPacket(
     }
 
     if (p?.server_keep_alive !== undefined) {
+      checkInteger("server_keep_alive", p.server_keep_alive, 0, 65535);
       tw.addUint8(Property.Server_Keep_Alive);
       tw.addUint16(p.server_keep_alive);
     }
@@ -528,7 +697,7 @@ export function serializeConnAckPacket(
     }
 
     if (p?.authentication_data !== undefined) {
-      if (p?.authentication_method === undefined) {
+      if (p.authentication_method === undefined) {
         throw new Error(
           "authentication data can only be set if the authentication method is set",
         );
@@ -549,19 +718,35 @@ export function serializePublishPacket(
   packet: MakeSerializePacketType<PublishPacket>,
   w: Writer,
   overrides?: {
-    topic?: Topic;
+    topic?: Topic | "";
     topic_alias?: number;
   },
 ): Uint8Array {
   w.beginMessage();
   const qos = packet.qos ?? QoS.At_most_once_delivery;
+  if (qos === QoS.Reserved) {
+    throw new Error("QoS 3 (Reserved) is not a valid QoS");
+  }
 
-  w.addUTF8String(overrides?.topic ?? packet.topic);
+  const effectiveTopic = overrides?.topic ?? packet.topic;
+  const effectiveAlias =
+    overrides?.topic_alias ?? packet.properties?.topic_alias;
+  if (effectiveTopic === "") {
+    if (effectiveAlias === undefined) {
+      throw new Error(
+        "Invalid PUBLISH: topic cannot be empty unless topic_alias is set",
+      );
+    }
+  } else {
+    asTopic(effectiveTopic);
+  }
+  w.addUTF8String(effectiveTopic);
 
   if (packet.packet_identifier !== undefined) {
     if (qos === QoS.At_most_once_delivery) {
       throw new Error("packet_identifier can only be set for QoS !== 0");
     }
+    checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
     w.addUint16(packet.packet_identifier);
   } else {
     if (qos !== QoS.At_most_once_delivery) {
@@ -569,65 +754,114 @@ export function serializePublishPacket(
     }
   }
 
-  w.addProperties(packet.properties, (tw: Writer, p) => {
-    if (typeof packet.payload === "string") {
-      tw.addUint8(Property.Payload_Format_Indicator);
-      tw.addUint8(PayloadFormatIndicator.UTF8);
-    }
-    if (p?.message_expiry_interval !== undefined) {
-      tw.addUint8(Property.Message_Expiry_Interval);
-      tw.addUint32(p.message_expiry_interval);
-    }
-
-    if (p?.content_type !== undefined) {
-      tw.addUint8(Property.Content_Type);
-      tw.addUTF8String(p.content_type);
-    }
-
-    if (p?.response_topic !== undefined) {
-      tw.addUint8(Property.Response_Topic);
-      tw.addUTF8String(p.response_topic);
-    }
-
-    if (p?.correlation_data !== undefined) {
-      tw.addUint8(Property.Correlation_Data);
-      tw.addBinaryData(p.correlation_data);
-    }
-
-    if (p?.subscription_identifier !== undefined) {
-      for (const subscription of p.subscription_identifier) {
-        tw.addUint8(Property.Subscription_Identifier);
-        tw.addVariableByteInteger(subscription);
-      }
-    }
-
-    const alias = overrides?.topic_alias ?? p?.topic_alias;
-    if (alias !== undefined) {
-      if (alias === 0) {
-        throw new Error("Topic Alias must not be 0");
-      }
-      tw.addUint8(Property.Topic_Alias);
-      tw.addUint16(alias);
-    }
-
-    tw.addUserProperties(p?.user_properties);
-  });
-
-  if (packet.payload === undefined) {
-    // no payload
-  } else if (typeof packet.payload === "string") {
-    w.addString(packet.payload);
-  } else if (packet.payload instanceof DataReader) {
-    w.addArray(packet.payload.asUint8Array());
+  if (
+    packet.properties === undefined &&
+    typeof packet.payload !== "string" &&
+    overrides?.topic_alias === undefined
+  ) {
+    // Fast path: no explicit properties, no implicit payload format indicator
+    // and no topic alias override. The property section is a single zero
+    // length byte.
+    w.addUint8(0);
   } else {
-    w.addArray(packet.payload);
+    w.addProperties(packet.properties, (tw: Writer, p) => {
+      const pfi = p?.payload_format_indicator;
+      if (pfi !== undefined) {
+        tw.addUint8(Property.Payload_Format_Indicator);
+        tw.addUint8(pfi);
+      } else if (typeof packet.payload === "string") {
+        tw.addUint8(Property.Payload_Format_Indicator);
+        tw.addUint8(PayloadFormatIndicator.UTF8);
+      }
+      if (p?.message_expiry_interval !== undefined) {
+        checkInteger(
+          "message_expiry_interval",
+          p.message_expiry_interval,
+          0,
+          0xffff_ffff,
+        );
+        tw.addUint8(Property.Message_Expiry_Interval);
+        tw.addUint32(p.message_expiry_interval);
+      }
+
+      if (p?.content_type !== undefined) {
+        tw.addUint8(Property.Content_Type);
+        tw.addUTF8String(p.content_type);
+      }
+
+      if (p?.response_topic !== undefined) {
+        tw.addUint8(Property.Response_Topic);
+        tw.addUTF8String(p.response_topic);
+      }
+
+      if (p?.correlation_data !== undefined) {
+        tw.addUint8(Property.Correlation_Data);
+        tw.addBinaryData(p.correlation_data);
+      }
+
+      if (p?.subscription_identifier !== undefined) {
+        for (const subscription of p.subscription_identifier) {
+          if (subscription === 0) {
+            throw new Error("Subscription Identifier must not be 0");
+          }
+          tw.addUint8(Property.Subscription_Identifier);
+          tw.addVariableByteInteger(subscription);
+        }
+      }
+
+      const alias = overrides?.topic_alias ?? p?.topic_alias;
+      if (alias !== undefined) {
+        if (alias === 0) {
+          throw new Error("Topic Alias must not be 0");
+        }
+        checkInteger("topic_alias", alias, 1, 65535);
+        tw.addUint8(Property.Topic_Alias);
+        tw.addUint16(alias);
+      }
+
+      tw.addUserProperties(p?.user_properties);
+    });
   }
 
-  const flags = (packet.dup ? 0b1000 : 0) |
-    (qos << 1) |
-    (packet.retain ? 0b0001 : 0);
+  // [MQTT-3.3.1-2] The DUP flag must be 0 for all QoS 0 messages.
+  if (qos === QoS.At_most_once_delivery && packet.dup) {
+    throw new Error("DUP must not be set when QoS is 0");
+  }
+  const flags =
+    (packet.dup ? 0b1000 : 0) | (qos << 1) | (packet.retain ? 0b0001 : 0);
 
-  return w.finalizeMessage(ControlPacketType.Publish, flags);
+  if (packet.payload === undefined) {
+    return w.finalizeMessage(ControlPacketType.Publish, flags);
+  }
+  if (typeof packet.payload === "string") {
+    // Encode once. For large payloads, append the encoded bytes directly so
+    // the writer buffer does not grow to (and retain) several times the
+    // payload size.
+    const bytes = w.encodeString(packet.payload);
+    if (bytes.byteLength < 256) {
+      w.addArray(bytes);
+      return w.finalizeMessage(ControlPacketType.Publish, flags);
+    }
+    return w.finalizeMessageWithPayload(
+      ControlPacketType.Publish,
+      flags,
+      bytes,
+    );
+  }
+  const payload =
+    packet.payload instanceof DataReader
+      ? packet.payload.asUint8Array()
+      : packet.payload;
+  if (payload.byteLength < 256) {
+    // For small payloads the single copy from the writer buffer is faster.
+    w.addArray(payload);
+    return w.finalizeMessage(ControlPacketType.Publish, flags);
+  }
+  return w.finalizeMessageWithPayload(
+    ControlPacketType.Publish,
+    flags,
+    payload,
+  );
 }
 
 /**
@@ -639,7 +873,8 @@ export function serializePubAckPacket(
   w: Writer,
 ): Uint8Array {
   w.beginMessage();
-  w.addUint16(packet.packet_identifier!);
+  checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
+  w.addUint16(packet.packet_identifier);
   if (
     packet.reason_code !== PubAckReasonCode.Success ||
     packet.properties !== undefined
@@ -662,7 +897,8 @@ export function serializePubRecPacket(
   w: Writer,
 ): Uint8Array {
   w.beginMessage();
-  w.addUint16(packet.packet_identifier!);
+  checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
+  w.addUint16(packet.packet_identifier);
   if (
     packet.reason_code !== PubRecReasonCode.Success ||
     packet.properties !== undefined
@@ -685,7 +921,8 @@ export function serializePubRelPacket(
   w: Writer,
 ): Uint8Array {
   w.beginMessage();
-  w.addUint16(packet.packet_identifier!);
+  checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
+  w.addUint16(packet.packet_identifier);
   if (
     packet.reason_code !== PubRelReasonCode.Success ||
     packet.properties !== undefined
@@ -708,7 +945,8 @@ export function serializePubCompPacket(
   w: Writer,
 ): Uint8Array {
   w.beginMessage();
-  w.addUint16(packet.packet_identifier!);
+  checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
+  w.addUint16(packet.packet_identifier);
   if (
     packet.reason_code !== PubCompReasonCode.Success ||
     packet.properties !== undefined
@@ -735,10 +973,20 @@ export function serializeSubscribePacket(
     throw new Error("Empty subscriptions are not allowed");
   }
 
+  checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
   w.addUint16(packet.packet_identifier);
 
   w.addProperties(packet.properties, (tw: Writer, p) => {
-    if (p?.subscription_identifier) {
+    if (p?.subscription_identifier !== undefined) {
+      if (p.subscription_identifier <= 0) {
+        throw new Error("Subscription Identifier must be greater than 0");
+      }
+      checkInteger(
+        "subscription_identifier",
+        p.subscription_identifier,
+        1,
+        268_435_455,
+      );
       tw.addUint8(Property.Subscription_Identifier);
       tw.addVariableByteInteger(p.subscription_identifier);
     }
@@ -748,12 +996,23 @@ export function serializeSubscribePacket(
 
   for (const s of packet.subscriptions) {
     w.addUTF8String(s.topic);
-    const flag = (s.qos ?? 0) |
+    // [MQTT-3.8.3-4] No Local is a Protocol Error on shared subscriptions.
+    if (s.no_local && s.topic.startsWith("$share/")) {
+      throw new Error("no_local must not be set for a shared subscription");
+    }
+    const subQos = s.qos ?? QoS.At_most_once_delivery;
+    if (subQos === QoS.Reserved) {
+      throw new Error("QoS 3 (Reserved) is not a valid QoS");
+    }
+    const retainHandling =
+      s.retain_handling ??
+      RetainHandling.Send_retained_messages_at_the_time_of_the_subscribe;
+    checkInteger("retain handling", retainHandling, 0, 2);
+    const flag =
+      subQos |
       (s.no_local ? 0b100 : 0) |
       (s.retain_as_published ? 0b1000 : 0) |
-      ((s.retain_handling ??
-        RetainHandling.Send_retained_messages_at_the_time_of_the_subscribe) <<
-        4);
+      (retainHandling << 4);
     w.addUint8(flag);
   }
 
@@ -772,6 +1031,7 @@ export function serializeSubAckPacket(
   if (packet.reason_codes.length === 0) {
     throw new Error("reason_codes cannot be empty");
   }
+  checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
   w.addUint16(packet.packet_identifier);
 
   w.addProperties(packet.properties, (tw: Writer, p) => {
@@ -779,8 +1039,8 @@ export function serializeSubAckPacket(
     tw.addUserProperties(p?.user_properties);
   });
 
-  for (const s of packet.reason_codes) {
-    w.addUint8(s);
+  for (const reasonCode of packet.reason_codes) {
+    w.addUint8(reasonCode);
   }
 
   return w.finalizeMessage(ControlPacketType.SubAck, 0);
@@ -795,6 +1055,7 @@ export function serializeUnsubscribePacket(
   w: Writer,
 ): Uint8Array {
   w.beginMessage();
+  checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
   w.addUint16(packet.packet_identifier);
 
   w.addProperties(packet.properties, (tw: Writer, p) => {
@@ -824,6 +1085,7 @@ export function serializeUnsubAckPacket(
   if (packet.reason_codes.length === 0) {
     throw new Error("reason_codes cannot be empty");
   }
+  checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
   w.addUint16(packet.packet_identifier);
 
   w.addProperties(packet.properties, (tw: Writer, p) => {
@@ -831,8 +1093,8 @@ export function serializeUnsubAckPacket(
     tw.addUserProperties(p?.user_properties);
   });
 
-  for (const s of packet.reason_codes) {
-    w.addUint8(s);
+  for (const reasonCode of packet.reason_codes) {
+    w.addUint8(reasonCode);
   }
 
   return w.finalizeMessage(ControlPacketType.UnsubAck, 0);
@@ -842,13 +1104,11 @@ export function serializeUnsubAckPacket(
  * 3.12 Pre-serialized PINGREQ packet for efficient reuse.
  * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901195}
  */
-export const PingReqMessage: Uint8Array = (() => {
-  const writer = new Writer(
-    {
-      bufferSize: 5,
-      automaticallyExtendBuffer: false,
-    },
-  );
+export const PingReqMessage: Uint8Array = /* @__PURE__ */ (() => {
+  const writer = new Writer({
+    bufferSize: 5,
+    automaticallyExtendBuffer: false,
+  });
   return writer.finalizeMessage(ControlPacketType.PingReq, 0);
 })();
 
@@ -856,13 +1116,11 @@ export const PingReqMessage: Uint8Array = (() => {
  * 3.13 Pre-serialized PINGRESP packet for efficient reuse.
  * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc384800459}
  */
-export const PingRespMessage: Uint8Array = (() => {
-  const writer = new Writer(
-    {
-      bufferSize: 5,
-      automaticallyExtendBuffer: false,
-    },
-  );
+export const PingRespMessage: Uint8Array = /* @__PURE__ */ (() => {
+  const writer = new Writer({
+    bufferSize: 5,
+    automaticallyExtendBuffer: false,
+  });
   return writer.finalizeMessage(ControlPacketType.PingResp, 0);
 })();
 
@@ -875,8 +1133,8 @@ export function serializeDisconnectPacket(
   w: Writer,
 ): Uint8Array {
   w.beginMessage();
-  const reason_code = packet.reason_code ??
-    DisconnectReasonCode.Normal_disconnection;
+  const reason_code =
+    packet.reason_code ?? DisconnectReasonCode.Normal_disconnection;
   if (
     reason_code === DisconnectReasonCode.Normal_disconnection &&
     packet.properties === undefined
@@ -884,9 +1142,24 @@ export function serializeDisconnectPacket(
     return w.finalizeMessage(ControlPacketType.Disconnect, 0);
   }
 
+  if (
+    packet.properties?.server_reference !== undefined &&
+    reason_code !== DisconnectReasonCode.Server_moved &&
+    reason_code !== DisconnectReasonCode.Use_another_server
+  ) {
+    throw new Error(
+      "server_reference can only be set if the reason_code is Server_moved or Use_another_server",
+    );
+  }
   w.addUint8(reason_code);
   w.addProperties(packet.properties, (tw: Writer, p) => {
     if (p?.session_expiry_interval !== undefined) {
+      checkInteger(
+        "session_expiry_interval",
+        p.session_expiry_interval,
+        0,
+        0xffff_ffff,
+      );
       tw.addUint8(Property.Session_Expiry_Interval);
       tw.addUint32(p.session_expiry_interval);
     }
@@ -913,7 +1186,8 @@ export function serializeAuthPacket(
   w.beginMessage();
   const reason_code = packet.reason_code ?? AuthReasonCode.Success;
   if (
-    reason_code === AuthReasonCode.Success && packet.properties === undefined
+    reason_code === AuthReasonCode.Success &&
+    packet.properties === undefined
   ) {
     return w.finalizeMessage(ControlPacketType.Auth, 0);
   }
@@ -926,7 +1200,7 @@ export function serializeAuthPacket(
     }
 
     if (p?.authentication_data !== undefined) {
-      if (p?.authentication_method === undefined) {
+      if (p.authentication_method === undefined) {
         throw new Error(
           "authentication data can only be set if the authentication method is set",
         );
@@ -979,5 +1253,9 @@ export function serialize(packet: AllPacket, w: Writer): Uint8Array {
       return serializeDisconnectPacket(packet, w);
     case ControlPacketType.Auth:
       return serializeAuthPacket(packet, w);
+    default:
+      throw new Error(
+        `Cannot serialize unknown control packet type ${String((packet as { type: unknown }).type)}`,
+      );
   }
 }

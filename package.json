@@ -1,0 +1,107 @@
+{
+  "name": "ts-zeug",
+  "version": "1.7.0",
+  "description": "MQTT 5.0 client and MessagePack utilities for Node.js, Deno, Bun and the browser.",
+  "author": "Bernd Amend <typescript@berndamend.de>",
+  "license": "MIT",
+  "homepage": "https://github.com/BerndAmend/ts-zeug#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BerndAmend/ts-zeug.git"
+  },
+  "keywords": [
+    "mqtt",
+    "mqtt5",
+    "msgpack",
+    "messagepack",
+    "client",
+    "websocket",
+    "streams",
+    "typescript"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/mod.js",
+  "types": "./dist/mod.d.ts",
+  "imports": {
+    "#socket": {
+      "types": "./dist/helper/socket.d.ts",
+      "browser": "./dist/helper/socket.browser.js",
+      "default": "./dist/helper/socket.js"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/mod.d.ts",
+      "import": "./dist/mod.js",
+      "default": "./dist/mod.js"
+    },
+    "./helper": {
+      "types": "./dist/helper/mod.d.ts",
+      "import": "./dist/helper/mod.js",
+      "default": "./dist/helper/mod.js"
+    },
+    "./msgpack": {
+      "types": "./dist/msgpack/mod.d.ts",
+      "import": "./dist/msgpack/mod.js",
+      "default": "./dist/msgpack/mod.js"
+    },
+    "./mqtt": {
+      "types": "./dist/mqtt/mod.d.ts",
+      "import": "./dist/mqtt/mod.js",
+      "default": "./dist/mqtt/mod.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "prebuild": "npm run clean",
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "test": "vitest run",
+    "test:browser": "vitest run --config vitest.browser.config.ts",
+    "test:pack": "node scripts/pack-smoke.mjs",
+    "build:browser": "node scripts/build-browser.mjs",
+    "test:strict": "NODE_OPTIONS=--unhandled-rejections=strict vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc6 --noEmit",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "lint:package": "publint && attw --pack . --profile esm-only",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "prettier": {
+    "printWidth": 80,
+    "semi": true,
+    "singleQuote": false,
+    "trailingComma": "all"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.5",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.0.0",
+    "@vitest/browser-playwright": "^5.0.5",
+    "eslint": "^10.12.0",
+    "eslint-config-prettier": "^10.1.8",
+    "globals": "^17.13.0",
+    "playwright": "^1.64.1",
+    "prettier": "^3.9.10",
+    "publint": "^0.3.25",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "typescript-eslint": "^8.71.1",
+    "vite": "^8.3.4",
+    "vitest": "^5.0.3"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,2 +1,6 @@
 deno.lock
 .DS_Store
+node_modules/
+dist/
+
+.vitest/

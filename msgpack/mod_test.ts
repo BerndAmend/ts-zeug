@@ -1,11 +1,12 @@
 /**
  * Copyright 2023-2026 Bernd Amend. MIT license.
  */
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import { test } from "vitest";
+import { assert, assertEquals, assertThrows } from "../test_util.ts";
 import { deserialize, serialize, Serializer } from "./mod.ts";
 import { DataReader, toHexString } from "../helper/mod.ts";
 
-Deno.test(function serializeTest() {
+test(function serializeTest() {
   const s = new Serializer();
 
   const doit = (
@@ -57,36 +58,48 @@ Deno.test(function serializeTest() {
     "9f0102030405060708090a0b0c0d0ea568616c6c6f",
   );
   doit(
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, "hallo", "welt?", [
+    [
       1,
       2,
       3,
       4,
       5,
-      [1, 2, 3, 4, 5, [1, 2, 3, 4, 5, 6, [1, 2, 3, 4, 5, 6]]],
-    ]],
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      "hallo",
+      "welt?",
+      [1, 2, 3, 4, 5, [1, 2, 3, 4, 5, [1, 2, 3, 4, 5, 6, [1, 2, 3, 4, 5, 6]]]],
+    ],
     "dc00120102030405060708090a0b0c0d0e0fa568616c6c6fa577656c743f9601020304059601020304059701020304050696010203040506",
   );
-  doit({ "foo": "bar" }, "81a3666f6fa3626172");
+  doit({ foo: "bar" }, "81a3666f6fa3626172");
   doit(new Date());
 
   doit(
     {
-      "fisch": "hallo",
-      "oh": 42,
-      "bla": [1, 2, 3, 4, 5, 6],
+      fisch: "hallo",
+      oh: 42,
+      bla: [1, 2, 3, 4, 5, 6],
       "44": { "1": 2, "3": 4 },
       "99": 12.44,
-      "jein": 9383387773773,
+      jein: 9383387773773,
     },
     "86a2343482a13102a13304a23939cb4028e147ae147ae1a56669736368a568616c6c6fa26f682aa3626c6196010203040506a46a65696ecf00000888bd7ebb4d",
   );
 
   doit(
     {
-      "fisch": "hallo",
-      "oh": 42,
-      "bla": [
+      fisch: "hallo",
+      oh: 42,
+      bla: [
         1,
         2,
         3,
@@ -102,18 +115,7 @@ Deno.test(function serializeTest() {
         "Übung",
         2n ** 62n - 1n,
         2n ** 55n - 7n,
-        [
-          1,
-          [2, 3, 4, 5, 6, 7, 8, 9, 10],
-          3,
-          4,
-          5,
-          6,
-          7,
-          8,
-          9,
-          10,
-        ],
+        [1, [2, 3, 4, 5, 6, 7, 8, 9, 10], 3, 4, 5, 6, 7, 8, 9, 10],
         "hallo",
         undefined,
         "???",
@@ -121,9 +123,9 @@ Deno.test(function serializeTest() {
       ],
       44: { 1: 2, 3: 4 },
       99: 12.44,
-      "jein": 938338777332233773n,
-      "wie": undefined,
-      "wie2": undefined,
+      jein: 938338777332233773n,
+      wie: undefined,
+      wie2: undefined,
     },
     "88a2343482a13102a13304a23939cb4028e147ae147ae1a56669736368a568616c6c6fa26f682aa3626c61dc00140102030405060708090aa568616c6c6f63a6c39c62756e67cf3fffffffffffffffcf007ffffffffffff99a019902030405060708090a030405060708090aa568616c6c6fc0a33f3f3f2aa46a65696ecf0d05a6257ddcb62da3776965c0a477696532c0",
   );
@@ -145,39 +147,20 @@ Deno.test(function serializeTest() {
             9: "hihihihihihihihihihihihihihihihihihihi",
             10: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 0]),
           },
-          "bla": "123456789012345678901234567890",
+          bla: "123456789012345678901234567890",
         },
-        "nein": "123456789012345678901234567890",
+        nein: "123456789012345678901234567890",
       },
-      "äß": new Uint8Array([
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        0,
+      äß: new Uint8Array([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0,
       ]),
-      "something": "123456789012345678901234567890",
+      something: "123456789012345678901234567890",
     },
     "84a130ce499602d2a13182a13082a13082a139d9266869686968696869686968696869686968696869686968696869686968696869686968696869a23130c40a01020304050607080900a3626c61be313233343536373839303132333435363738393031323334353637383930a46e65696ebe313233343536373839303132333435363738393031323334353637383930a4c3a4c39fc4140102030405060708090001020304050607080900a9736f6d657468696e67be313233343536373839303132333435363738393031323334353637383930",
   );
 });
 
-Deno.test("msgpack: typed arrays, Set, Map and DataView roundtrip", () => {
+test("msgpack: typed arrays, Set, Map and DataView roundtrip", () => {
   const cases: [unknown, unknown][] = [
     [new Int16Array([1, -2, 3]), [1, -2, 3]],
     [new Uint16Array([1, 2, 3]), [1, 2, 3]],
@@ -188,7 +171,13 @@ Deno.test("msgpack: typed arrays, Set, Map and DataView roundtrip", () => {
     [new BigInt64Array([1n, -2n]), [1, -2]],
     [new BigUint64Array([1n, 2n]), [1, 2]],
     [new Set([1, "a"]), [1, "a"]],
-    [new Map([["k", 1], ["x", 2]]), { k: 1, x: 2 }],
+    [
+      new Map([
+        ["k", 1],
+        ["x", 2],
+      ]),
+      { k: 1, x: 2 },
+    ],
     [new DataView(new Uint8Array([1, 2, 3]).buffer), new Uint8Array([1, 2, 3])],
   ];
   for (const [input, expected] of cases) {
@@ -196,7 +185,7 @@ Deno.test("msgpack: typed arrays, Set, Map and DataView roundtrip", () => {
   }
 });
 
-Deno.test("msgpack: serializeNumbersAsFloats uses float32", () => {
+test("msgpack: serializeNumbersAsFloats uses float32", () => {
   const s = new Serializer();
   s.add(1.5, {
     transferTypedArraysAsBinary: false,
@@ -208,18 +197,22 @@ Deno.test("msgpack: serializeNumbersAsFloats uses float32", () => {
   assertEquals(deserialize(s.getBufferView()), 1.5);
 });
 
-Deno.test("msgpack: symbol and function throw", () => {
+test("msgpack: symbol and function throw", () => {
   assertThrows(() => serialize(Symbol("x")));
-  assertThrows(() => serialize(() => {}));
+  assertThrows(() => serialize(() => undefined));
 });
 
-Deno.test("msgpack: addExt rejects out-of-range type", () => {
+test("msgpack: addExt rejects out-of-range type", () => {
   const s = new Serializer();
-  assertThrows(() => s.addExt(128, new Uint8Array([1])));
-  assertThrows(() => s.addExt(-129, new Uint8Array([1])));
+  assertThrows(() => {
+    s.addExt(128, new Uint8Array([1]));
+  });
+  assertThrows(() => {
+    s.addExt(-129, new Uint8Array([1]));
+  });
 });
 
-Deno.test("msgpack: extension types roundtrip via handler", () => {
+test("msgpack: extension types roundtrip via handler", () => {
   const handler = (_type: number, data: DataReader) =>
     data.getUint8Array(data.remainingSize);
 
@@ -240,13 +233,13 @@ Deno.test("msgpack: extension types roundtrip via handler", () => {
   }
 });
 
-Deno.test("msgpack: unknown extension without handler throws", () => {
+test("msgpack: unknown extension without handler throws", () => {
   const s = new Serializer();
   s.addExt(42, new Uint8Array([1]));
   assertThrows(() => deserialize(s.getBufferView()));
 });
 
-Deno.test("msgpack: Date timestamp 32 and 96 roundtrip", () => {
+test("msgpack: Date timestamp 32 and 96 roundtrip", () => {
   // timestamp 32: whole seconds within 32-bit range
   const d32 = new Date(12345 * 1000);
   assertEquals(deserialize(serialize(d32)), d32);
@@ -256,7 +249,7 @@ Deno.test("msgpack: Date timestamp 32 and 96 roundtrip", () => {
   assertEquals(deserialize(serialize(d96)), d96);
 });
 
-Deno.test("msgpack: str_16 and bin_16 boundaries", () => {
+test("msgpack: str_16 and bin_16 boundaries", () => {
   const str256 = "a".repeat(256);
   assertEquals(deserialize(serialize(str256)), str256);
 
@@ -264,7 +257,7 @@ Deno.test("msgpack: str_16 and bin_16 boundaries", () => {
   assertEquals(deserialize(serialize(bin256)), bin256);
 });
 
-Deno.test("msgpack: map_16 and array_16 headers", () => {
+test("msgpack: map_16 and array_16 headers", () => {
   const obj: Record<string, number> = {};
   for (let i = 0; i < 16; i++) obj[`k${i}`] = i;
   assertEquals(deserialize(serialize(obj)), obj);
@@ -273,17 +266,24 @@ Deno.test("msgpack: map_16 and array_16 headers", () => {
   assertEquals(deserialize(serialize(arr)), arr);
 });
 
-Deno.test("msgpack: map key must be string or number", () => {
-  // fixmap(1) with a nil key
-  const r = new DataReader(new Uint8Array([0x81, 0xc0, 0x00]));
-  assertThrows(() => deserialize(r));
+test("msgpack: non-string keys retain their wire types", () => {
+  const data = new Map<number | string | undefined, string>([
+    [1, "number"],
+    ["1", "string"],
+    [undefined, "nil"],
+  ]);
+  assertEquals(deserialize(serialize(data)), data);
 });
 
-Deno.test("msgpack: never_used (0xc1) decodes to undefined", () => {
-  assertEquals(deserialize(new Uint8Array([0xc1])), undefined);
+test("msgpack: never_used (0xc1) is rejected", () => {
+  assertThrows(
+    () => deserialize(Uint8Array.of(0xc1)),
+    Error,
+    "Invalid MessagePack format",
+  );
 });
 
-Deno.test("msgpack: __proto__ map key does not pollute the prototype", () => {
+test("msgpack: __proto__ map key does not pollute the prototype", () => {
   // fixmap(1) { "__proto__": { "polluted": true } }
   const data = new Uint8Array([
     0x81,

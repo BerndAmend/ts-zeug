@@ -1,22 +1,37 @@
 /**
  * Copyright 2023-2026 Bernd Amend. MIT license.
  */
-import { assertEquals, assertThrows } from "@std/assert";
+import { expect, test } from "vitest";
+import { assertEquals, assertThrows } from "../test_util.ts";
 import {
+  abortable,
   DataReader,
   DataWriter,
+  deadline,
   intoUint8Array,
   nanoid,
   toHexString,
 } from "./mod.ts";
 
-Deno.test("intoUint8Array works for Uint8Array", () => {
+test("deadline and abortable reject even when the reason cannot be converted to a string", async () => {
+  const reason: unknown = Object.create(null);
+  const signal = new AbortController().signal;
+  // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- Test an arbitrary rejection reason.
+  const rejected = Promise.reject(reason);
+  await expect(deadline(rejected, 100)).rejects.toHaveProperty("cause", reason);
+  await expect(abortable(rejected, signal)).rejects.toHaveProperty(
+    "cause",
+    reason,
+  );
+});
+
+test("intoUint8Array works for Uint8Array", () => {
   const arr = new Uint8Array([1, 2, 3]);
   const result = intoUint8Array(arr);
   assertEquals(result, arr);
 });
 
-Deno.test("intoUint8Array works for ArrayBuffer", () => {
+test("intoUint8Array works for ArrayBuffer", () => {
   const buf = new ArrayBuffer(3);
   const view = new Uint8Array(buf);
   view.set([1, 2, 3]);
@@ -24,19 +39,19 @@ Deno.test("intoUint8Array works for ArrayBuffer", () => {
   assertEquals(Array.from(result), [1, 2, 3]);
 });
 
-Deno.test("toHexString returns correct hex value", () => {
+test("toHexString returns correct hex value", () => {
   const arr = [0, 15, 255];
   const hex = toHexString(arr);
   assertEquals(hex, "000fff");
 });
 
-Deno.test("nanoid returns correct length", () => {
+test("nanoid returns correct length", () => {
   const id = nanoid(10);
   assertEquals(typeof id, "string");
   assertEquals(id.length, 10);
 });
 
-Deno.test("DataWriter and DataReader: all types roundtrip", () => {
+test("DataWriter and DataReader: all types roundtrip", () => {
   const writer = new DataWriter({
     bufferSize: 128,
     automaticallyExtendBuffer: true,
@@ -142,7 +157,7 @@ Deno.test("DataWriter and DataReader: all types roundtrip", () => {
   assertEquals(reader.getUint8Array(3), bin);
 });
 
-Deno.test("DataReader: getDataReader returns correct slice", () => {
+test("DataReader: getDataReader returns correct slice", () => {
   const arr = new Uint8Array([1, 2, 3, 4, 5]);
   const reader = new DataReader(arr);
   reader.getUint8();
@@ -152,7 +167,7 @@ Deno.test("DataReader: getDataReader returns correct slice", () => {
   assertEquals(sub.byteLength, 2);
 });
 
-Deno.test("DataReader: reading out of bounds throws", () => {
+test("DataReader: reading out of bounds throws", () => {
   const arr = new Uint8Array([1, 2, 3]);
   const reader = new DataReader(arr);
   assertThrows(() => reader.getUint32());
@@ -162,7 +177,7 @@ Deno.test("DataReader: reading out of bounds throws", () => {
   assertThrows(() => reader.getDataReader(10));
 });
 
-Deno.test("DataWriter: buffer grows automatically", () => {
+test("DataWriter: buffer grows automatically", () => {
   const writer = new DataWriter({
     bufferSize: 2,
     automaticallyExtendBuffer: true,
@@ -176,16 +191,18 @@ Deno.test("DataWriter: buffer grows automatically", () => {
   assertEquals(buf[99], 99);
 });
 
-Deno.test("DataWriter: buffer does not grow if not allowed", () => {
+test("DataWriter: buffer does not grow if not allowed", () => {
   const writer = new DataWriter({
     bufferSize: 2,
     automaticallyExtendBuffer: false,
   });
   writer.addUint16(1);
-  assertThrows(() => writer.addUint8(2));
+  assertThrows(() => {
+    writer.addUint8(2);
+  });
 });
 
-Deno.test("DataReader: subarray and slice", () => {
+test("DataReader: subarray and slice", () => {
   const arr = new Uint8Array([1, 2, 3, 4, 5]);
   const reader = new DataReader(arr);
   const sub = reader.getUint8Array(3);
@@ -194,7 +211,7 @@ Deno.test("DataReader: subarray and slice", () => {
   assertEquals(reader.getUint8(), 5);
 });
 
-Deno.test("intoUint8Array works for SharedArrayBuffer", () => {
+test("intoUint8Array works for SharedArrayBuffer", () => {
   const sab = new SharedArrayBuffer(4);
   const view = new Uint8Array(sab);
   view.set([10, 20, 30, 40]);
@@ -202,7 +219,7 @@ Deno.test("intoUint8Array works for SharedArrayBuffer", () => {
   assertEquals(Array.from(result), [10, 20, 30, 40]);
 });
 
-Deno.test("DataWriter and DataReader: large buffer handling", () => {
+test("DataWriter and DataReader: large buffer handling", () => {
   const size = 100_000;
   const writer = new DataWriter({
     bufferSize: 16,
@@ -225,7 +242,7 @@ Deno.test("DataWriter and DataReader: large buffer handling", () => {
   assertEquals(reader.hasMoreData, false);
 });
 
-Deno.test("DataWriter and DataReader: big-endian is the default", () => {
+test("DataWriter and DataReader: big-endian is the default", () => {
   const writer = new DataWriter({ bufferSize: 8 });
   assertEquals(writer.littleEndian, false);
   writer.addUint16(0x0102);
@@ -242,21 +259,43 @@ Deno.test("DataWriter and DataReader: big-endian is the default", () => {
   assertEquals(reader.getUint16(), 0x0708);
 
   // buffer does not grow by default when writing beyond its capacity
-  assertThrows(() => writer.addUint8(1));
+  assertThrows(() => {
+    writer.addUint8(1);
+  });
 });
 
-Deno.test("DataWriter littleEndian: bytes are the reverse of big-endian", () => {
-  const writes: Array<(w: DataWriter) => void> = [
-    (w) => w.addUint16(0x1234),
-    (w) => w.addInt16(-2),
-    (w) => w.addUint32(0x89abcdef),
-    (w) => w.addInt32(-2147483648),
-    (w) => w.addUint64(Number.MAX_SAFE_INTEGER),
-    (w) => w.addInt64(Number.MIN_SAFE_INTEGER),
-    (w) => w.addFloat32(1.0),
-    (w) => w.addFloat64(-1.5),
-    (w) => w.addBigUint64(0x0102030405060708n),
-    (w) => w.addBigInt64(-0x0102030405060708n),
+test("DataWriter littleEndian: bytes are the reverse of big-endian", () => {
+  const writes: ((w: DataWriter) => void)[] = [
+    (w) => {
+      w.addUint16(0x1234);
+    },
+    (w) => {
+      w.addInt16(-2);
+    },
+    (w) => {
+      w.addUint32(0x89abcdef);
+    },
+    (w) => {
+      w.addInt32(-2147483648);
+    },
+    (w) => {
+      w.addUint64(Number.MAX_SAFE_INTEGER);
+    },
+    (w) => {
+      w.addInt64(Number.MIN_SAFE_INTEGER);
+    },
+    (w) => {
+      w.addFloat32(1.0);
+    },
+    (w) => {
+      w.addFloat64(-1.5);
+    },
+    (w) => {
+      w.addBigUint64(0x0102030405060708n);
+    },
+    (w) => {
+      w.addBigInt64(-0x0102030405060708n);
+    },
   ];
   for (const add of writes) {
     const be = new DataWriter({
@@ -277,7 +316,7 @@ Deno.test("DataWriter littleEndian: bytes are the reverse of big-endian", () => 
   }
 });
 
-Deno.test("DataReader littleEndian: reads hand-crafted little-endian bytes", () => {
+test("DataReader littleEndian: reads hand-crafted little-endian bytes", () => {
   const bytes = new Uint8Array([
     0x34,
     0x12, // uint16 0x1234
@@ -320,7 +359,7 @@ Deno.test("DataReader littleEndian: reads hand-crafted little-endian bytes", () 
   assertEquals(beReader.getInt16(), -257);
 });
 
-Deno.test("DataReader littleEndian: reads 64-bit values", () => {
+test("DataReader littleEndian: reads 64-bit values", () => {
   // 0x0102030405060708 stored little-endian (least significant byte first)
   const a = new DataReader(
     new Uint8Array([0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]),
@@ -348,14 +387,7 @@ Deno.test("DataReader littleEndian: reads 64-bit values", () => {
 
   // 2^63 has the sign bit set: unsigned vs signed interpretation differs
   const signBitBytes = new Uint8Array([
-    0x00,
-    0x00,
-    0x00,
-    0x00,
-    0x00,
-    0x00,
-    0x00,
-    0x80,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
   ]);
   const c = new DataReader(signBitBytes, undefined, undefined, true);
   assertEquals(c.getBigUint64(), 2n ** 63n);
@@ -372,32 +404,29 @@ Deno.test("DataReader littleEndian: reads 64-bit values", () => {
   assertEquals(e.getUint64(), Number.MAX_SAFE_INTEGER);
 });
 
-Deno.test(
-  "DataReader littleEndian: getBigUintOrUint64/getBigIntOrInt64 always return BigInt",
-  () => {
-    const writer = new DataWriter({
-      bufferSize: 64,
-      automaticallyExtendBuffer: true,
-      littleEndian: true,
-    });
-    writer.addUint64(5);
-    writer.addInt64(-3);
-    writer.addUint64(2 ** 53 - 1);
-    writer.addInt64(-(2 ** 53 - 1));
-    const reader = new DataReader(
-      writer.getBufferView(),
-      undefined,
-      undefined,
-      true,
-    );
-    assertEquals(reader.getBigUintOrUint64(), 5n);
-    assertEquals(reader.getBigIntOrInt64(), -3n);
-    assertEquals(reader.getBigUintOrUint64(), BigInt(2 ** 53 - 1));
-    assertEquals(reader.getBigIntOrInt64(), BigInt(-(2 ** 53 - 1)));
-  },
-);
+test("DataReader littleEndian: getBigUintOrUint64/getBigIntOrInt64 always return BigInt", () => {
+  const writer = new DataWriter({
+    bufferSize: 64,
+    automaticallyExtendBuffer: true,
+    littleEndian: true,
+  });
+  writer.addUint64(5);
+  writer.addInt64(-3);
+  writer.addUint64(2 ** 53 - 1);
+  writer.addInt64(-(2 ** 53 - 1));
+  const reader = new DataReader(
+    writer.getBufferView(),
+    undefined,
+    undefined,
+    true,
+  );
+  assertEquals(reader.getBigUintOrUint64(), 5n);
+  assertEquals(reader.getBigIntOrInt64(), -3n);
+  assertEquals(reader.getBigUintOrUint64(), BigInt(2 ** 53 - 1));
+  assertEquals(reader.getBigIntOrInt64(), BigInt(-(2 ** 53 - 1)));
+});
 
-Deno.test("DataReader littleEndian: getDataReader inherits endianness", () => {
+test("DataReader littleEndian: getDataReader inherits endianness", () => {
   const writer = new DataWriter({
     bufferSize: 16,
     littleEndian: true,
@@ -417,7 +446,7 @@ Deno.test("DataReader littleEndian: getDataReader inherits endianness", () => {
   assertEquals(reader.getUint32(), 0x01020304);
 });
 
-Deno.test("DataWriter littleEndian: buffer grows while keeping byte order", () => {
+test("DataWriter littleEndian: buffer grows while keeping byte order", () => {
   const writer = new DataWriter({
     bufferSize: 8,
     automaticallyExtendBuffer: true,
@@ -442,7 +471,7 @@ Deno.test("DataWriter littleEndian: buffer grows while keeping byte order", () =
   assertEquals(reader.hasMoreData, false);
 });
 
-Deno.test("DataWriter and DataReader: little-endian roundtrip", () => {
+test("DataWriter and DataReader: little-endian roundtrip", () => {
   const writer = new DataWriter({
     bufferSize: 128,
     automaticallyExtendBuffer: true,

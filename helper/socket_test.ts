@@ -1,17 +1,17 @@
 /**
  * Tests for the Node.js socket transport wrappers.
  */
-import { assertStringIncludes } from "@std/assert";
+import { test } from "vitest";
+import { assertStringIncludes } from "../test_util.ts";
 import net from "node:net";
 import { connectTcp, connectTls } from "./socket.ts";
 
-Deno.test("connectTcp: connection refused rejects", async () => {
-  const err = await connectTcp("127.0.0.1", 1)
-    .catch((e: unknown) => e);
+test("connectTcp: connection refused rejects", async () => {
+  const err = await connectTcp("127.0.0.1", 1).catch((e: unknown) => e);
   assertStringIncludes(String(err), "ECONNREFUSED");
 });
 
-Deno.test("connectTcp: round-trips data through an echo server", async () => {
+test("connectTcp: round-trips data through an echo server", async () => {
   const server = net.createServer((socket) => {
     socket.on("data", (chunk) => socket.write(chunk));
   });
@@ -24,7 +24,7 @@ Deno.test("connectTcp: round-trips data through an echo server", async () => {
 
   const reader = readable.getReader();
   const { value, done } = await reader.read();
-  assertStringIncludes(new TextDecoder().decode(value!), "ping");
+  assertStringIncludes(new TextDecoder().decode(value), "ping");
   assertStringIncludes(String(done), "false");
 
   writer.releaseLock();
@@ -38,8 +38,7 @@ Deno.test("connectTcp: round-trips data through an echo server", async () => {
   });
 });
 
-Deno.test("connectTls: connection refused rejects", async () => {
-  const err = await connectTls("127.0.0.1", 1)
-    .catch((e: unknown) => e);
+test("connectTls: connection refused rejects", async () => {
+  const err = await connectTls("127.0.0.1", 1).catch((e: unknown) => e);
   assertStringIncludes(String(err), "ECONNREFUSED");
 });

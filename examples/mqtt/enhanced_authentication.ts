@@ -1,7 +1,7 @@
 /**
  * Copyright 2023-2026 Bernd Amend. MIT license.
  */
-import { mqtt } from "@bernd/ts-zeug";
+import { mqtt } from "../../mod.ts";
 
 await using client = new mqtt.Client(
   "mqtt://localhost",
@@ -18,9 +18,9 @@ await using client = new mqtt.Client(
   },
 );
 
-Deno.addSignalListener("SIGINT", () => {
+process.on("SIGINT", () => {
   console.log("interrupted!");
-  client.close();
+  void client.close();
 });
 
 try {
@@ -48,10 +48,12 @@ try {
         try {
           mqtt.logPacket(
             await client.subscribe({
-              subscriptions: [{
-                topic: mqtt.asTopicFilter("#"),
-                retain_as_published: true,
-              }],
+              subscriptions: [
+                {
+                  topic: mqtt.asTopicFilter("#"),
+                  retain_as_published: true,
+                },
+              ],
               properties: { subscription_identifier: 5 },
             }),
           );
@@ -82,7 +84,7 @@ try {
             console.log(
               `%c${p.topic}`,
               `${p.retain ? "color: blue;" : ""} font-weight: bold`,
-              p.payload as string,
+              p.payload,
             );
           }
         }

@@ -5,9 +5,184 @@
  * @license MIT
  * @copyright 2023-2026 Bernd Amend
  */
-export { abortable, deadline, delay } from "@std/async";
-
 export * from "./websocket.ts";
+
+/**
+ * Error thrown by {@link deadline} when the timeout expires.
+ * Extends `DOMException` with the name `"TimeoutError"` so it matches the
+ * behavior of `@std/async`'s `deadline`.
+ */
+export class DeadlineError extends DOMException {
+  constructor(message = "Deadline exceeded") {
+    super(message, "TimeoutError");
+  }
+}
+
+function toError(value: unknown): Error {
+  if (Error.isError(value)) return value;
+  try {
+    return new Error(String(value), { cause: value });
+  } catch {
+    return new Error("Promise rejected with a non-Error value", {
+      cause: value,
+    });
+  }
+}
+
+/**
+ * Returns a promise that resolves after the given number of milliseconds.
+ * @param ms - Delay in milliseconds
+ * @param options - Optional abort signal that rejects the promise
+ */
+export function delay(
+  ms: number,
+  options?: { signal?: AbortSignal },
+): Promise<void> {
+  const signal = options?.signal;
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(
+        toError(signal.reason ?? new DOMException("Aborted", "AbortError")),
+      );
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        toError(signal?.reason ?? new DOMException("Aborted", "AbortError")),
+      );
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Resolves with the result of `promise`, or rejects with a
+ * {@link DeadlineError} if it does not settle within `ms` milliseconds.
+ * @param promise - The promise to wait for
+ * @param ms - Timeout in milliseconds
+ * @param options - Optional abort signal that rejects the promise
+ */
+export function deadline<T>(
+  promise: Promise<T>,
+  ms: number,
+  options?: { signal?: AbortSignal },
+): Promise<T> {
+  const signal = options?.signal;
+  if (Number.isNaN(ms)) {
+    void promise.catch(() => undefined);
+    return Promise.reject(new RangeError("Deadline ms must not be NaN"));
+  }
+  if (signal?.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(
+      toError(signal.reason ?? new DOMException("Aborted", "AbortError")),
+    );
+  }
+  if (ms <= 0) {
+    void promise.catch(() => undefined);
+    return Promise.reject(new DeadlineError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let remaining = ms;
+
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        toError(signal?.reason ?? new DOMException("Aborted", "AbortError")),
+      );
+    };
+    const armTimer = () => {
+      if (!Number.isFinite(remaining)) return;
+      const chunk = Math.min(remaining, 0x7fff_ffff);
+      remaining -= chunk;
+      timer = setTimeout(() => {
+        if (settled) return;
+        if (remaining > 0) {
+          armTimer();
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(new DeadlineError());
+      }, chunk);
+    };
+
+    armTimer();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(toError(error));
+      },
+    );
+  });
+}
+
+/**
+ * Awaits `promise` but rejects when `signal` is aborted.
+ * @param promise - The promise to wait for
+ * @param signal - The abort signal
+ */
+export function abortable<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(
+      toError(signal.reason ?? new DOMException("Aborted", "AbortError")),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(
+        toError(signal.reason ?? new DOMException("Aborted", "AbortError")),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(toError(error));
+      },
+    );
+  });
+}
 
 /**
  * Represents a buffer-like type that can be used for binary data operations.
@@ -56,6 +231,16 @@ export type Brand<B> = { [__brand]: B };
  */
 export type Branded<T, B> = T & Brand<B>;
 
+/** `SharedArrayBuffer` is absent outside cross-origin-isolated browsers. */
+export function isSharedArrayBuffer(
+  value: unknown,
+): value is SharedArrayBuffer {
+  return (
+    typeof SharedArrayBuffer !== "undefined" &&
+    value instanceof SharedArrayBuffer
+  );
+}
+
 /**
  * Converts various buffer types to a Uint8Array.
  * For ArrayBufferView, this returns a view with the same underlying buffer.
@@ -63,16 +248,12 @@ export type Branded<T, B> = T & Brand<B>;
  * @param buffer - The input buffer to convert
  * @returns A Uint8Array representing the buffer contents
  */
-export function intoUint8Array(
-  buffer: Buffer,
-): Uint8Array {
+export function intoUint8Array(buffer: Buffer): Uint8Array {
   if (buffer instanceof Uint8Array) {
     return buffer;
   } else if (ArrayBuffer.isView(buffer)) {
     return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-  } else if (
-    buffer instanceof ArrayBuffer || buffer instanceof SharedArrayBuffer
-  ) {
+  } else if (buffer instanceof ArrayBuffer || isSharedArrayBuffer(buffer)) {
     return new Uint8Array(buffer);
   } else {
     return Uint8Array.from(buffer);
@@ -97,19 +278,18 @@ export type NanoID = Branded<string, "NanoID">;
  * ```
  */
 export function nanoid(t = 21): NanoID {
-  return crypto.getRandomValues(new Uint8Array(t))
+  return crypto
+    .getRandomValues(new Uint8Array(t))
     .reduce(
-      (
-        result,
-        value,
-      ) => (result +
+      (result, value) =>
+        result +
         ((value &= 63) < 36
           ? value.toString(36)
           : value < 62
-          ? (value - 26).toString(36).toUpperCase()
-          : value > 62
-          ? "-"
-          : "_")),
+            ? (value - 26).toString(36).toUpperCase()
+            : value > 62
+              ? "-"
+              : "_"),
       "",
     ) as NanoID;
 }
@@ -124,9 +304,10 @@ export function nanoid(t = 21): NanoID {
  * ```
  */
 export function toHexString(arr: ArrayLike<number> | Iterable<number>): string {
-  return Array.from(arr, (byte) => {
-    return `0${(byte & 0xFF).toString(16)}`.slice(-2);
-  }).join("");
+  if (arr instanceof Uint8Array) {
+    return arr.toHex();
+  }
+  return Uint8Array.from(arr as ArrayLike<number>).toHex();
 }
 
 /**
@@ -149,17 +330,33 @@ export class DataReader {
     buffer: DataReader | Uint8Array | ArrayBuffer,
     byteOffset?: number,
     byteLength?: number,
-    public littleEndian = false,
+    littleEndian = false,
   ) {
+    if (
+      !(buffer instanceof DataReader) &&
+      !(buffer instanceof Uint8Array) &&
+      !(buffer instanceof ArrayBuffer) &&
+      !ArrayBuffer.isView(buffer) &&
+      !isSharedArrayBuffer(buffer)
+    ) {
+      throw new TypeError("DataReader requires a binary buffer");
+    }
+    this.littleEndian = littleEndian;
     byteOffset ??= 0;
-    byteLength ??= buffer.byteLength;
 
-    if (byteOffset < 0 || byteLength < 0) {
+    if (!Number.isInteger(byteOffset) || byteOffset < 0) {
       throw new Error("byteOffset and byteLength must be non-negative");
     }
-    if (
-      byteOffset + byteLength > buffer.byteLength
-    ) {
+    if (byteOffset > buffer.byteLength) {
+      throw new Error(
+        `byteOffset (${byteOffset}) exceeds buffer length (${buffer.byteLength})`,
+      );
+    }
+    byteLength ??= buffer.byteLength - byteOffset;
+    if (!Number.isInteger(byteLength) || byteLength < 0) {
+      throw new Error("byteOffset and byteLength must be non-negative");
+    }
+    if (byteOffset + byteLength > buffer.byteLength) {
       throw new Error(
         `byteOffset (${byteOffset}) + byteLength (${byteLength}) exceeds buffer length (${buffer.byteLength})`,
       );
@@ -345,10 +542,7 @@ export class DataReader {
    */
   getUint8Array(byteLength: number): Uint8Array {
     const pos = this.#getReadPosition(byteLength);
-    return this.#buffer.subarray(
-      pos,
-      this.#byteOffset + this.#pos,
-    );
+    return this.#buffer.subarray(pos, this.#byteOffset + this.#pos);
   }
 
   /**
@@ -387,18 +581,21 @@ export class DataReader {
 
   /**
    * Sets the read position.
-   * @throws If value is negative or exceeds byteLength
+   * @throws If value is outside the integer range from 0 to byteLength
    */
   set pos(value: number) {
-    if (value < 0 || value > this.byteLength) {
+    if (!Number.isInteger(value) || value < 0 || value > this.byteLength) {
       throw new Error(
-        `pos (${value}) must be between 0 and ${this.byteLength}`,
+        `pos (${value}) must be an integer between 0 and ${this.byteLength}`,
       );
     }
     this.#pos = value;
   }
 
   #getReadPosition(byteLength: number): number {
+    if (!Number.isInteger(byteLength) || byteLength < 0) {
+      throw new RangeError("Read length must be a non-negative integer");
+    }
     if (this.#pos + byteLength > this.byteLength) {
       throw new IncompleteDataError(
         `length (${byteLength}) exceeds the remaining size of the buffer (${
@@ -412,6 +609,8 @@ export class DataReader {
   }
 
   #pos = 0;
+  /** If true, multi-byte values are read in little-endian byte order (default: false, big-endian). */
+  littleEndian: boolean;
   /** The total length of the readable buffer in bytes. */
   readonly byteLength: number;
   #byteOffset: number;
@@ -433,7 +632,14 @@ export class DataReader {
    * A TextDecoder instance for UTF-8 string decoding.
    * This is a static property to avoid creating a new instance for every DataReader.
    */
-  static textDecoder: TextDecoder = new TextDecoder();
+  static textDecoder: TextDecoder = /* @__PURE__ */ new TextDecoder("utf-8", {
+    // Reject ill-formed UTF-8 (MQTT strings and MessagePack `str` payloads must
+    // be well-formed). Use a non-fatal decoder explicitly when replacement
+    // characters are desired.
+    fatal: true,
+    // Keep a leading BOM: MQTT strings/byte payloads must round-trip unchanged.
+    ignoreBOM: true,
+  });
 }
 
 /**
@@ -450,13 +656,11 @@ export class DataWriter {
    * @param options.automaticallyExtendBuffer - If true, buffer grows automatically when needed (default: false)
    * @param options.littleEndian - If true, multi-byte values are written in little-endian byte order (default: false, big-endian)
    */
-  constructor(
-    options: {
-      bufferSize: number;
-      automaticallyExtendBuffer?: boolean;
-      littleEndian?: boolean;
-    },
-  ) {
+  constructor(options: {
+    bufferSize: number;
+    automaticallyExtendBuffer?: boolean;
+    littleEndian?: boolean;
+  }) {
     const buffer = new ArrayBuffer(options.bufferSize);
     this.view = new DataView(buffer);
     this.bytes = new Uint8Array(buffer);
@@ -571,11 +775,13 @@ export class DataWriter {
 
   /**
    * Writes an unsigned 64-bit integer from a JavaScript number.
-   * @warning Logs a warning if value exceeds Number.MAX_SAFE_INTEGER. Use addBigUint64 for full precision.
+   * @throws {RangeError} If value is negative or not a safe integer. Use addBigUint64 for larger values.
    */
   addUint64(value: number) {
-    if (!Number.isSafeInteger(value)) {
-      console.warn(value, "exceeds MAX_SAFE_INTEGER. Precision may be lost");
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(
+        `addUint64 expects a non-negative safe integer, got ${value}; use addBigUint64 for larger values`,
+      );
     }
     if (this.littleEndian) {
       this.addBigUint64(BigInt(value));
@@ -591,11 +797,13 @@ export class DataWriter {
 
   /**
    * Writes a signed 64-bit integer from a JavaScript number.
-   * @warning Logs a warning if value is outside safe integer range. Use addBigInt64 for full precision.
+   * @throws {RangeError} If value is outside the safe integer range. Use addBigInt64 for larger values.
    */
   addInt64(value: number) {
     if (!Number.isSafeInteger(value)) {
-      console.warn(value, "exceeds MAX_SAFE_INTEGER. Precision may be lost");
+      throw new RangeError(
+        `addInt64 expects a safe integer, got ${value}; use addBigInt64 for larger values`,
+      );
     }
     if (this.littleEndian) {
       this.addBigInt64(BigInt(value));
