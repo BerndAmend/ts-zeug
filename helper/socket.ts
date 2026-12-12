@@ -18,11 +18,23 @@ export type NodeLowLevelConnection = {
 };
 
 function abortReason(signal: AbortSignal): Error {
-  return Error.isError(signal.reason)
-    ? signal.reason
-    : new Error("The connection attempt was aborted", {
-        cause: signal.reason,
-      });
+  const reason: unknown = signal.reason;
+  if (Error.isError(reason)) return reason;
+  if (reason === undefined) return new DOMException("Aborted", "AbortError");
+  return new Error("The connection attempt was aborted", {
+    cause: reason,
+  });
+}
+
+function guardDestroyedSocketError(socket: Socket | TLSSocket): void {
+  if (socket.closed || socket.listenerCount("error") > 0) return;
+  const noop = () => {
+    // Absorb queued errors emitted during socket teardown.
+  };
+  socket.once("error", noop);
+  socket.once("close", () => {
+    socket.off("error", noop);
+  });
 }
 
 /**
@@ -54,6 +66,11 @@ function waitForConnection(
     if (settled) return;
     settled = true;
     cleanup();
+    // Attach a no-op error listener before destroy() so any error queued on
+    // nextTick cannot crash the process as an unhandled 'error' event.
+    socket.on("error", () => {
+      // ignore
+    });
     try {
       socket.destroy();
     } catch {
@@ -95,7 +112,13 @@ export async function connectTcp(
   port: number,
   signal?: AbortSignal,
 ): Promise<NodeLowLevelConnection> {
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
   const { default: net } = await import("node:net");
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
   const socket = net.connect({ host: hostname, port });
   return waitForConnection(socket, "connect", signal);
 }
@@ -112,8 +135,21 @@ export async function connectTls(
   port: number,
   signal?: AbortSignal,
 ): Promise<NodeLowLevelConnection> {
-  const { default: tls } = await import("node:tls");
-  const socket = tls.connect(port, hostname);
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
+  const [{ default: tls }, { default: net }] = await Promise.all([
+    import("node:tls"),
+    import("node:net"),
+  ]);
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
+  const socket = tls.connect({
+    host: hostname,
+    port,
+    servername: net.isIP(hostname) === 0 ? hostname : undefined,
+  });
   return waitForConnection(socket, "secureConnect", signal);
 }
 
@@ -128,7 +164,13 @@ export async function connectUnix(
   path: string,
   signal?: AbortSignal,
 ): Promise<NodeLowLevelConnection> {
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
   const { default: net } = await import("node:net");
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
   const socket = net.connect({ path });
   return waitForConnection(socket, "connect", signal);
 }
@@ -151,12 +193,16 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
   // cancelled, and the controller must not be touched once it has been closed
   // or errored.
   let closed = false;
+  let cleanupReadable = () => {
+    // Replaced once readable.start() attaches listeners.
+  };
   const closeReadable = (
     controller: ReadableStreamDefaultController<Uint8Array>,
     error?: Error,
   ) => {
     if (closed) return;
     closed = true;
+    cleanupReadable();
     try {
       if (error === undefined) controller.close();
       else controller.error(error);
@@ -167,16 +213,10 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
 
   const readable = new ReadableStream<Uint8Array>({
     start(controller) {
-      // Always attach an error listener so a queued error event on an already
-      // destroyed socket cannot crash the process as an unhandled error.
-      socket.on("error", (err: Error) => {
+      const onError = (err: Error) => {
         closeReadable(controller, err);
-      });
-      if (socket.destroyed) {
-        closeReadable(controller);
-        return;
-      }
-      socket.on("data", (chunk: Uint8Array) => {
+      };
+      const onData = (chunk: Uint8Array) => {
         if (closed) return;
         controller.enqueue(
           new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
@@ -186,25 +226,75 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
         if (desiredSize !== null && desiredSize <= 0) {
           socket.pause();
         }
-      });
-      socket.on("end", () => {
+      };
+      const onEnd = () => {
         closeReadable(controller);
-      });
+      };
       // A locally destroyed socket emits `close` without `end`/`error`.
-      socket.on("close", () => {
+      const onClose = () => {
         closeReadable(controller);
-      });
+      };
+      cleanupReadable = () => {
+        socket.off("data", onData);
+        socket.off("end", onEnd);
+        socket.off("close", onClose);
+        socket.off("error", onError);
+      };
+
+      if (socket.destroyed) {
+        guardDestroyedSocketError(socket);
+        closeReadable(controller, socket.errored ?? undefined);
+        return;
+      }
+      if (socket.readableEnded) {
+        closeReadable(controller);
+        return;
+      }
+
+      socket.on("error", onError);
+      socket.on("data", onData);
+      socket.on("end", onEnd);
+      socket.on("close", onClose);
     },
     pull() {
       if (!closed) socket.resume();
     },
     cancel() {
       closed = true;
+      cleanupReadable();
+      guardDestroyedSocketError(socket);
       socket.destroy();
     },
   });
 
+  let cleanupWritable = () => {
+    // Replaced once writable.start() attaches listeners.
+  };
+
   const writable = new WritableStream({
+    start(controller) {
+      const onWritableError = (err: Error) => {
+        cleanupWritable();
+        controller.error(err);
+      };
+      const onWritableClose = () => {
+        cleanupWritable();
+        controller.error(new Error("The socket was closed"));
+      };
+      cleanupWritable = () => {
+        socket.off("error", onWritableError);
+        socket.off("close", onWritableClose);
+      };
+
+      if (socket.destroyed) {
+        guardDestroyedSocketError(socket);
+        controller.error(socket.errored ?? new Error("The socket was closed"));
+        return;
+      }
+
+      socket.on("error", onWritableError);
+      socket.on("close", onWritableClose);
+    },
     write(chunk: Uint8Array | string) {
       if (socket.destroyed) {
         return Promise.reject(new Error("The socket was closed"));
@@ -221,12 +311,16 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
       });
     },
     close() {
+      cleanupWritable();
       // Wait for the writable side to flush, and surface errors that happen
-      // before the FIN is handed to the kernel. Resolves early when there is
-      // nothing left to flush or the socket is already gone.
+      // before the FIN is handed to the kernel.
       return new Promise<void>((resolve, reject) => {
-        if (socket.destroyed || socket.writableFinished) {
+        if (socket.writableFinished) {
           resolve();
+          return;
+        }
+        if (socket.destroyed) {
+          reject(socket.errored ?? new Error("The socket was closed"));
           return;
         }
         let settled = false;
@@ -248,7 +342,7 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
         // A peer that destroys the socket before the FIN is flushed emits
         // `close` without `finish`.
         const onClose = () => {
-          done();
+          done(new Error("The socket closed before finishing"));
         };
         socket.once("error", onError);
         socket.once("finish", onFinish);
@@ -261,6 +355,8 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
       });
     },
     abort() {
+      cleanupWritable();
+      guardDestroyedSocketError(socket);
       // WritableStream.abort() is used for forced shutdown (e.g. keep-alive
       // timeout). Destroying the socket also unblocks the readable side.
       socket.destroy();
