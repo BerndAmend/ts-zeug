@@ -1,13 +1,15 @@
 /**
  * Copyright 2023-2026 Bernd Amend. MIT license.
  */
-import { expect, test } from "vitest";
-import { assertEquals, assertThrows } from "../test_util.ts";
+import vm from "node:vm";
+import { expect, test, vi } from "vitest";
+import { assertEquals, assertRejects, assertThrows } from "../test_util.ts";
 import {
   abortable,
   DataReader,
   DataWriter,
   deadline,
+  delay,
   intoUint8Array,
   nanoid,
   toHexString,
@@ -560,4 +562,215 @@ test("DataWriter and DataReader: little-endian roundtrip", () => {
   assertEquals(Math.abs(reader.getFloat32() - 1.2345) < 1e-6, true);
   assertEquals(Math.abs(reader.getFloat64() + 9.87654321) < 1e-10, true);
   assertEquals(reader.hasMoreData, false);
+});
+
+test("delay: resolves for 0, negative, and -Infinity ms", async () => {
+  await delay(0);
+  await delay(-10);
+  await delay(-Infinity);
+});
+
+test("delay: rejects on NaN", async () => {
+  await assertRejects(() => delay(Number.NaN), RangeError, "NaN");
+});
+
+test("delay: waits indefinitely on Infinity until aborted", async () => {
+  vi.useFakeTimers();
+  try {
+    const controller = new AbortController();
+    let settled = false;
+    const promise = delay(Infinity, { signal: controller.signal }).then(
+      () => {
+        settled = true;
+      },
+      (err: unknown) => {
+        settled = true;
+        throw err;
+      },
+    );
+    await vi.advanceTimersByTimeAsync(0x7fff_ffff * 2);
+    assertEquals(settled, false);
+    const reason = new Error("stop infinite wait");
+    controller.abort(reason);
+    await expect(promise).rejects.toBe(reason);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("delay: chunks timers larger than 32-bit signed max without overflowing", async () => {
+  vi.useFakeTimers();
+  try {
+    const total = 0x7fff_ffff + 1000;
+    let resolved = false;
+    const promise = delay(total).then(() => {
+      resolved = true;
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    assertEquals(resolved, false);
+    await vi.advanceTimersByTimeAsync(0x7fff_ffff - 1000);
+    assertEquals(resolved, false);
+    await vi.advanceTimersByTimeAsync(1000);
+    await promise;
+    assertEquals(resolved, true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("delay: aborts cleanly mid-chunk for large delays", async () => {
+  vi.useFakeTimers();
+  try {
+    const controller = new AbortController();
+    const promise = delay(0x7fff_ffff * 2 + 500, { signal: controller.signal });
+    await vi.advanceTimersByTimeAsync(0x7fff_ffff + 100);
+    const custom = new Error("cancelled mid-chunk");
+    controller.abort(custom);
+    await expect(promise).rejects.toBe(custom);
+    assertEquals(vi.getTimerCount(), 0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("delay, deadline, and abortable preserve null abort reason", async () => {
+  const preAborted = new AbortController();
+  preAborted.abort(null);
+
+  await expect(
+    delay(100, { signal: preAborted.signal }),
+  ).rejects.toHaveProperty("cause", null);
+  await expect(
+    deadline(new Promise(() => undefined), 100, { signal: preAborted.signal }),
+  ).rejects.toHaveProperty("cause", null);
+  await expect(
+    abortable(new Promise(() => undefined), preAborted.signal),
+  ).rejects.toHaveProperty("cause", null);
+
+  const live = new AbortController();
+  const pendingDelay = delay(1000, { signal: live.signal });
+  const pendingDeadline = deadline(new Promise(() => undefined), 1000, {
+    signal: live.signal,
+  });
+  const pendingAbortable = abortable(new Promise(() => undefined), live.signal);
+  live.abort(null);
+
+  await expect(pendingDelay).rejects.toHaveProperty("cause", null);
+  await expect(pendingDeadline).rejects.toHaveProperty("cause", null);
+  await expect(pendingAbortable).rejects.toHaveProperty("cause", null);
+});
+
+test("DataReader: accepts SharedArrayBuffer and decodes UTF-8 strings safely", () => {
+  const encoded = new TextEncoder().encode("Hello, 世界!");
+  const sab = new SharedArrayBuffer(encoded.byteLength + 4);
+  const view = new Uint8Array(sab);
+  view.set(encoded, 2);
+
+  const reader = new DataReader(sab, 2, encoded.byteLength);
+  assertEquals(reader.getUTF8String(encoded.byteLength), "Hello, 世界!");
+  assertEquals(reader.hasMoreData, false);
+});
+
+test("DataReader: accepts ArrayBufferView and cross-realm ArrayBuffer", () => {
+  const int16 = new Int16Array([0x0102, 0x0304]);
+  const viewReader = new DataReader(int16);
+  assertEquals(viewReader.byteLength, 4);
+
+  const dv = new DataView(int16.buffer, 2, 2);
+  const dvReader = new DataReader(dv);
+  assertEquals(dvReader.byteLength, 2);
+
+  const foreignBuf = vm.runInNewContext(
+    "(() => { const b = new ArrayBuffer(4); new Uint8Array(b).set([0xde, 0xad, 0xbe, 0xef]); return b; })()",
+  ) as ArrayBuffer;
+  assertEquals(foreignBuf instanceof ArrayBuffer, false);
+  assertEquals(
+    Array.from(intoUint8Array(foreignBuf)),
+    [0xde, 0xad, 0xbe, 0xef],
+  );
+
+  const foreignReader = new DataReader(foreignBuf);
+  assertEquals(foreignReader.getUint32(), 0xdeadbeef);
+});
+
+test("DataWriter: constructor rejects invalid bufferSize and accepts 0", () => {
+  assertThrows(() => new DataWriter({ bufferSize: -1 }), RangeError);
+  assertThrows(() => new DataWriter({ bufferSize: Number.NaN }), RangeError);
+  assertThrows(() => new DataWriter({ bufferSize: Infinity }), RangeError);
+  assertThrows(() => new DataWriter({ bufferSize: 1.5 }), RangeError);
+
+  const zeroWriter = new DataWriter({
+    bufferSize: 0,
+    automaticallyExtendBuffer: true,
+  });
+  zeroWriter.addUint32(0x12345678);
+  assertEquals(
+    Array.from(zeroWriter.getBufferView()),
+    [0x12, 0x34, 0x56, 0x78],
+  );
+});
+
+test("DataWriter: addUint64 and addInt64 fail atomically without partial writes", () => {
+  const writerU = new DataWriter({
+    bufferSize: 6,
+    automaticallyExtendBuffer: false,
+  });
+  writerU.addUint16(0xaabb);
+  assertThrows(() => {
+    writerU.addUint64(0x112233445566);
+  }, RangeError);
+  assertEquals(writerU.pos, 2);
+  // Backing buffer bytes beyond pos must not have been overwritten.
+  const fullU = new Uint8Array(writerU.getBufferView().buffer);
+  assertEquals(Array.from(fullU), [0xaa, 0xbb, 0, 0, 0, 0]);
+
+  const writerI = new DataWriter({
+    bufferSize: 6,
+    automaticallyExtendBuffer: false,
+  });
+  writerI.addUint16(0xccdd);
+  assertThrows(() => {
+    writerI.addInt64(-0x112233445566);
+  }, RangeError);
+  assertEquals(writerI.pos, 2);
+  const fullI = new Uint8Array(writerI.getBufferView().buffer);
+  assertEquals(Array.from(fullI), [0xcc, 0xdd, 0, 0, 0, 0]);
+});
+
+test("DataWriter: getBufferView and getCopy interpret negative indices relative to pos", () => {
+  const writer = new DataWriter({ bufferSize: 100 });
+  writer.addArray([10, 20, 30, 40, 50]);
+
+  assertEquals(Array.from(writer.getBufferView(-2)), [40, 50]);
+  assertEquals(Array.from(writer.getBufferView(0, -1)), [10, 20, 30, 40]);
+  assertEquals(Array.from(writer.getBufferView(1, -1)), [20, 30, 40]);
+  assertEquals(Array.from(writer.getBufferView(0, 99)), [10, 20, 30, 40, 50]);
+
+  assertEquals(Array.from(writer.getCopy(-2)), [40, 50]);
+  assertEquals(Array.from(writer.getCopy(0, -1)), [10, 20, 30, 40]);
+  assertEquals(Array.from(writer.getCopy(1, -1)), [20, 30, 40]);
+  assertEquals(Array.from(writer.getCopy(0, 99)), [10, 20, 30, 40, 50]);
+
+  // Verify getCopy returns an independent copy while getBufferView shares memory.
+  const copy = writer.getCopy(-2);
+  copy[0] = 99;
+  assertEquals(Array.from(writer.getBufferView(-2)), [40, 50]);
+});
+
+test("DataWriter: resize allocates max(2*cap, requiredSize) and copies only written bytes", () => {
+  const writer = new DataWriter({
+    bufferSize: 4,
+    automaticallyExtendBuffer: true,
+  });
+  writer.addArray([1, 2, 3, 4]);
+  writer.reset();
+  writer.addArray([10, 20]);
+  // Grow to fit 20 bytes total (pos=2 + 18 = 20 > 2*4=8 => capacity becomes 20).
+  writer.addArray(new Uint8Array(18).fill(7));
+  const view = writer.getBufferView();
+  assertEquals(view.length, 20);
+  assertEquals(view.buffer.byteLength, 20);
+  assertEquals(view[0], 10);
+  assertEquals(view[1], 20);
+  assertEquals(view[2], 7);
 });

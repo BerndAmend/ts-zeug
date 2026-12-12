@@ -29,6 +29,13 @@ function toError(value: unknown): Error {
   }
 }
 
+function abortReason(signal?: AbortSignal): Error {
+  const reason: unknown = signal?.reason;
+  return reason !== undefined
+    ? toError(reason)
+    : new DOMException("Aborted", "AbortError");
+}
+
 /**
  * Returns a promise that resolves after the given number of milliseconds.
  * @param ms - Delay in milliseconds
@@ -39,24 +46,49 @@ export function delay(
   options?: { signal?: AbortSignal },
 ): Promise<void> {
   const signal = options?.signal;
+  if (Number.isNaN(ms)) {
+    return Promise.reject(new RangeError("Delay ms must not be NaN"));
+  }
+  if (signal?.aborted) {
+    return Promise.reject(abortReason(signal));
+  }
   return new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(
-        toError(signal.reason ?? new DOMException("Aborted", "AbortError")),
-      );
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(
-        toError(signal?.reason ?? new DOMException("Aborted", "AbortError")),
-      );
-    };
-    const timer = setTimeout(() => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let remaining = Math.max(0, ms);
+
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
       signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(abortReason(signal));
+    };
+    const armTimer = () => {
+      if (!Number.isFinite(remaining)) return;
+      const chunk = Math.min(remaining, 0x7fff_ffff);
+      remaining -= chunk;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (settled) return;
+        if (remaining > 0) {
+          armTimer();
+          return;
+        }
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, chunk);
+    };
+
     signal?.addEventListener("abort", onAbort, { once: true });
+    armTimer();
   });
 }
 
@@ -79,9 +111,7 @@ export function deadline<T>(
   }
   if (signal?.aborted) {
     void promise.catch(() => undefined);
-    return Promise.reject(
-      toError(signal.reason ?? new DOMException("Aborted", "AbortError")),
-    );
+    return Promise.reject(abortReason(signal));
   }
   if (ms <= 0) {
     void promise.catch(() => undefined);
@@ -103,9 +133,7 @@ export function deadline<T>(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(
-        toError(signal?.reason ?? new DOMException("Aborted", "AbortError")),
-      );
+      reject(abortReason(signal));
     };
     const armTimer = () => {
       if (!Number.isFinite(remaining)) return;
@@ -153,18 +181,14 @@ export function abortable<T>(
 ): Promise<T> {
   if (signal.aborted) {
     void promise.catch(() => undefined);
-    return Promise.reject(
-      toError(signal.reason ?? new DOMException("Aborted", "AbortError")),
-    );
+    return Promise.reject(abortReason(signal));
   }
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      reject(
-        toError(signal.reason ?? new DOMException("Aborted", "AbortError")),
-      );
+      reject(abortReason(signal));
     };
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
@@ -231,13 +255,21 @@ export type Brand<B> = { [__brand]: B };
  */
 export type Branded<T, B> = T & Brand<B>;
 
+function isArrayBuffer(value: unknown): value is ArrayBuffer {
+  return (
+    value instanceof ArrayBuffer ||
+    Object.prototype.toString.call(value) === "[object ArrayBuffer]"
+  );
+}
+
 /** `SharedArrayBuffer` is absent outside cross-origin-isolated browsers. */
 export function isSharedArrayBuffer(
   value: unknown,
 ): value is SharedArrayBuffer {
   return (
-    typeof SharedArrayBuffer !== "undefined" &&
-    value instanceof SharedArrayBuffer
+    (typeof SharedArrayBuffer !== "undefined" &&
+      value instanceof SharedArrayBuffer) ||
+    Object.prototype.toString.call(value) === "[object SharedArrayBuffer]"
   );
 }
 
@@ -253,7 +285,7 @@ export function intoUint8Array(buffer: Buffer): Uint8Array {
     return buffer;
   } else if (ArrayBuffer.isView(buffer)) {
     return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-  } else if (buffer instanceof ArrayBuffer || isSharedArrayBuffer(buffer)) {
+  } else if (isArrayBuffer(buffer) || isSharedArrayBuffer(buffer)) {
     return new Uint8Array(buffer);
   } else {
     return Uint8Array.from(buffer);
@@ -320,14 +352,14 @@ export function toHexString(arr: ArrayLike<number> | Iterable<number>): string {
 export class DataReader {
   /**
    * Creates a new DataReader instance.
-   * @param buffer - The source buffer, can be a DataReader or Uint8Array.
+   * @param buffer - The source buffer (DataReader, ArrayBufferView, ArrayBuffer, or SharedArrayBuffer).
    * @param byteOffset - The offset in bytes from the start of the buffer.
    *                     If a DataReader is passed, the pos is ignored, use getDataReader() instead.
    * @param byteLength - The length in bytes to read from the buffer.
    * @param littleEndian - If true, multi-byte values are read in little-endian byte order (default: false, big-endian)
    */
   constructor(
-    buffer: DataReader | Uint8Array | ArrayBuffer,
+    buffer: DataReader | ArrayBufferView | ArrayBuffer | SharedArrayBuffer,
     byteOffset?: number,
     byteLength?: number,
     littleEndian = false,
@@ -335,7 +367,7 @@ export class DataReader {
     if (
       !(buffer instanceof DataReader) &&
       !(buffer instanceof Uint8Array) &&
-      !(buffer instanceof ArrayBuffer) &&
+      !isArrayBuffer(buffer) &&
       !ArrayBuffer.isView(buffer) &&
       !isSharedArrayBuffer(buffer)
     ) {
@@ -554,7 +586,8 @@ export class DataReader {
   getUTF8String(byteLength: number): string {
     const arr = this.getUint8Array(byteLength);
     try {
-      return DataReader.textDecoder.decode(arr);
+      const input = isSharedArrayBuffer(arr.buffer) ? arr.slice() : arr;
+      return DataReader.textDecoder.decode(input);
     } catch (e) {
       this.#pos -= byteLength;
       throw e;
@@ -661,6 +694,11 @@ export class DataWriter {
     automaticallyExtendBuffer?: boolean;
     littleEndian?: boolean;
   }) {
+    if (!Number.isInteger(options.bufferSize) || options.bufferSize < 0) {
+      throw new RangeError(
+        `bufferSize (${options.bufferSize}) must be a non-negative integer`,
+      );
+    }
     const buffer = new ArrayBuffer(options.bufferSize);
     this.view = new DataView(buffer);
     this.bytes = new Uint8Array(buffer);
@@ -679,7 +717,7 @@ export class DataWriter {
    * @param end - End offset (default: current position)
    */
   getBufferView(begin?: number, end?: number): Uint8Array {
-    return this.bytes.subarray(begin ?? 0, end ?? this.pos);
+    return this.bytes.subarray(0, this.pos).subarray(begin, end);
   }
 
   /**
@@ -688,7 +726,7 @@ export class DataWriter {
    * @param end - End offset (default: current position)
    */
   getCopy(begin?: number, end?: number): Uint8Array {
-    return this.bytes.slice(begin ?? 0, end ?? this.pos);
+    return this.bytes.subarray(0, this.pos).slice(begin, end);
   }
 
   /**
@@ -703,7 +741,7 @@ export class DataWriter {
     const requiredSize = this.pos + appendLength;
 
     if (this.view.byteLength < requiredSize) {
-      this.#resizeBuffer(requiredSize * 2);
+      this.#resizeBuffer(Math.max(this.bytes.byteLength * 2, requiredSize));
     }
   }
 
@@ -714,7 +752,9 @@ export class DataWriter {
     this.view = new DataView(buffer);
     this.bytes = new Uint8Array(buffer);
 
-    this.bytes.set(oldBytes);
+    if (this.pos > 0) {
+      this.bytes.set(oldBytes.subarray(0, this.pos));
+    }
   }
 
   /** Writes an unsigned 8-bit integer. */
@@ -788,6 +828,9 @@ export class DataWriter {
       return;
     }
     this.ensureBufferSize(8);
+    if (this.pos < 0 || this.pos + 8 > this.view.byteLength) {
+      throw new RangeError("Offset is outside the bounds of the DataView");
+    }
     const high = Math.floor(value / 0x1_0000_0000);
     const low = value | 0;
     this.view.setUint32(this.pos, high);
@@ -810,6 +853,9 @@ export class DataWriter {
       return;
     }
     this.ensureBufferSize(8);
+    if (this.pos < 0 || this.pos + 8 > this.view.byteLength) {
+      throw new RangeError("Offset is outside the bounds of the DataView");
+    }
     const high = Math.floor(value / 0x1_0000_0000);
     const low = value | 0;
     this.view.setInt32(this.pos, high);
