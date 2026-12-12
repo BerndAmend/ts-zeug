@@ -1,12 +1,17 @@
 /**
  * Copyright 2023-2026 Bernd Amend. MIT license.
  */
-import { test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { assert, assertEquals, assertThrows } from "../test_util.ts";
 import { deserialize, serialize, Serializer } from "./mod.ts";
-import { DataReader, toHexString } from "../helper/mod.ts";
+import {
+  DataReader,
+  DataWriter,
+  IncompleteDataError,
+  toHexString,
+} from "../helper/mod.ts";
 
-test(function serializeTest() {
+test("serializeTest", () => {
   const s = new Serializer();
 
   const doit = (
@@ -24,7 +29,7 @@ test(function serializeTest() {
   };
 
   doit({}, "80");
-  assertEquals(deserialize(new Uint8Array()), null);
+  assertThrows(() => deserialize(new Uint8Array()), IncompleteDataError);
 
   doit(true, "c3");
   doit(false, "c2");
@@ -162,6 +167,9 @@ test(function serializeTest() {
 
 test("msgpack: typed arrays, Set, Map and DataView roundtrip", () => {
   const cases: [unknown, unknown][] = [
+    [new Int8Array([1, -2, -128, 127]), [1, -2, -128, 127]],
+    [new Uint8ClampedArray([0, 128, 255]), [0, 128, 255]],
+    [new Uint8Array([1, 2, 255]), new Uint8Array([1, 2, 255])],
     [new Int16Array([1, -2, 3]), [1, -2, 3]],
     [new Uint16Array([1, 2, 3]), [1, 2, 3]],
     [new Int32Array([1, -2, 3]), [1, -2, 3]],
@@ -191,10 +199,20 @@ test("msgpack: serializeNumbersAsFloats uses float32", () => {
     transferTypedArraysAsBinary: false,
     serializeNumbersAsFloats: true,
   });
+  assertEquals(toHexString(s.getBufferView()), "ca3fc00000");
   assertEquals(deserialize(s.getBufferView()), 1.5);
   s.reset();
   s.add(1.5);
+  assertEquals(toHexString(s.getBufferView()), "cb3ff8000000000000");
   assertEquals(deserialize(s.getBufferView()), 1.5);
+
+  // Non-safe integers keep float64 precision even when serializeNumbersAsFloats is true
+  const nonSafeInt = 2 ** 53 + 2;
+  const encodedNonSafe = serialize(nonSafeInt, {
+    serializeNumbersAsFloats: true,
+  });
+  assertEquals(encodedNonSafe[0], 0xcb);
+  assertEquals(deserialize(encodedNonSafe), nonSafeInt);
 });
 
 test("msgpack: symbol and function throw", () => {
@@ -319,4 +337,264 @@ test("msgpack: __proto__ map key does not pollute the prototype", () => {
     undefined,
     "Object.prototype must not be polluted",
   );
+});
+
+test("msgpack: deserialize enforces big-endian on little-endian DataReader", () => {
+  const encoded = serialize({
+    u16: 300,
+    u32: 0x12345678,
+    i64: -(2 ** 40),
+    u64Big: 2n ** 62n + 5n,
+    f64: 1.5,
+    str: "hello world",
+    bin: new Uint8Array([1, 2, 3, 4]),
+    date: new Date(1_700_000_000_123),
+  });
+  const reader = new DataReader(encoded, 0, encoded.byteLength, true);
+  assertEquals(reader.littleEndian, true);
+  const decoded = deserialize(reader);
+  assertEquals(reader.littleEndian, true);
+  assertEquals(decoded, {
+    u16: 300,
+    u32: 0x12345678,
+    i64: -(2 ** 40),
+    u64Big: 2n ** 62n + 5n,
+    f64: 1.5,
+    str: "hello world",
+    bin: new Uint8Array([1, 2, 3, 4]),
+    date: new Date(1_700_000_000_123),
+  });
+
+  // Also restores littleEndian when deserialization throws
+  const badReader = new DataReader(Uint8Array.of(0xc1), 0, 1, true);
+  assertThrows(() => deserialize(badReader));
+  assertEquals(badReader.littleEndian, true);
+  assertEquals(badReader.pos, 0);
+});
+
+test("msgpack: negative zero and explicit float encoding", () => {
+  // serialize(-0) and add(-0) emit float64 -0 and round-trip as -0
+  const negZero64 = serialize(-0);
+  assertEquals(toHexString(negZero64), "cb8000000000000000");
+  assert(Object.is(deserialize(negZero64), -0));
+
+  // serialize(-0, { serializeNumbersAsFloats: true }) emits float32 -0
+  const negZero32 = serialize(-0, { serializeNumbersAsFloats: true });
+  assertEquals(toHexString(negZero32), "ca80000000");
+  assert(Object.is(deserialize(negZero32), -0));
+
+  // Explicit addFloat32/addFloat64 always emit float formats, even for safe ints
+  const s = new Serializer();
+  s.addFloat32(42);
+  assertEquals(toHexString(s.getBufferView()), "ca42280000");
+  assertEquals(deserialize(s.getBufferView()), 42);
+
+  s.reset();
+  s.addFloat32(-0);
+  assertEquals(toHexString(s.getBufferView()), "ca80000000");
+  assert(Object.is(deserialize(s.getBufferView()), -0));
+
+  s.reset();
+  s.addFloat64(42);
+  assertEquals(toHexString(s.getBufferView()), "cb4045000000000000");
+  assertEquals(deserialize(s.getBufferView()), 42);
+
+  s.reset();
+  s.addFloat64(-0);
+  assertEquals(toHexString(s.getBufferView()), "cb8000000000000000");
+  assert(Object.is(deserialize(s.getBufferView()), -0));
+
+  // Special floats round-trip
+  assert(Number.isNaN(deserialize(serialize(NaN))));
+  assertEquals(deserialize(serialize(Infinity)), Infinity);
+  assertEquals(deserialize(serialize(-Infinity)), -Infinity);
+  assert(
+    Number.isNaN(
+      deserialize(serialize(NaN, { serializeNumbersAsFloats: true })),
+    ),
+  );
+  assertEquals(
+    deserialize(serialize(Infinity, { serializeNumbersAsFloats: true })),
+    Infinity,
+  );
+});
+
+test("msgpack: Timestamp 96 sub-millisecond boundary and out-of-range handling", () => {
+  const makeTimestamp96 = (sec: bigint, nsec: number): Uint8Array => {
+    const w = new DataWriter({ bufferSize: 15 });
+    w.addUint8(0xc7); // ext_8
+    w.addUint8(12);
+    w.addInt8(-1);
+    w.addUint32(nsec);
+    w.addBigInt64(sec);
+    return w.getCopy();
+  };
+
+  // Max Date with sub-millisecond nsec >= 500_000 must not round up to Invalid Date
+  const maxDate = deserialize(makeTimestamp96(8_640_000_000_000n, 500_001));
+  assert(maxDate instanceof Date);
+  assertEquals(maxDate.getTime(), 8_640_000_000_000_000);
+
+  // Min Date with sub-millisecond nsec
+  const minDate = deserialize(makeTimestamp96(-8_640_000_000_000n, 500_001));
+  assert(minDate instanceof Date);
+  assertEquals(minDate.getTime(), -8_640_000_000_000_000);
+
+  // Negative timestamp with sub-second nsec
+  const negHalfSec = deserialize(makeTimestamp96(-1n, 500_000_000));
+  assert(negHalfSec instanceof Date);
+  assertEquals(negHalfSec.getTime(), -500);
+
+  // Out-of-range Timestamp 96 throws RangeError without extensionHandler
+  for (const [sec, nsec] of [
+    [2n ** 62n, 0],
+    [-(2n ** 62n), 0],
+    [8_640_000_000_000n, 1_000_000],
+    [-8_640_000_000_001n, 999_999_999],
+  ] as [bigint, number][]) {
+    const bytes = makeTimestamp96(sec, nsec);
+    assertThrows(() => deserialize(bytes), RangeError);
+
+    // Delegates to extensionHandler with rewound DataReader when provided
+    const decoded = deserialize(bytes, (type, data) => {
+      assertEquals(type, -1);
+      assertEquals(data.pos, 0);
+      assertEquals(data.remainingSize, 12);
+      const gotNsec = data.getUint32();
+      const gotSec = data.getBigInt64();
+      return { sec: gotSec, nsec: gotNsec };
+    });
+    assertEquals(decoded, { sec, nsec });
+  }
+
+  // Invalid nsec (>= 1e9) always throws even when extensionHandler is supplied
+  const badNsec = makeTimestamp96(0n, 1_000_000_000);
+  assertThrows(
+    () => deserialize(badNsec, () => "should not be called"),
+    Error,
+    "Invalid MessagePack timestamp nanoseconds",
+  );
+});
+
+test("msgpack: duplicate string keys decode to plain object (last wins)", () => {
+  // fixmap(2) { "a": 1, "a": 2 }
+  const dup = new Uint8Array([0x82, 0xa1, 0x61, 0x01, 0xa1, 0x61, 0x02]);
+  const res = deserialize(dup);
+  assert(!(res instanceof Map));
+  assertEquals(res, { a: 2 });
+
+  // Duplicate "__proto__" key stays safe own property with last value
+  const protoKey = [0xa9, 0x5f, 0x5f, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x5f, 0x5f];
+  const dupProto = new Uint8Array([0x82, ...protoKey, 0x01, ...protoKey, 0x02]);
+  const resProto = deserialize(dupProto) as Record<string, unknown>;
+  assert(!(resProto instanceof Map));
+  assert(Object.prototype.hasOwnProperty.call(resProto, "__proto__"));
+  assertEquals(
+    Object.getOwnPropertyDescriptor(resProto, "__proto__")?.value,
+    2,
+  );
+});
+
+test("msgpack: validates 32-bit length before allocating buffer", () => {
+  const s = new Serializer({ bufferSize: 16 });
+  const spy = vi.spyOn(DataWriter.prototype, "ensureBufferSize");
+  try {
+    const fakeHuge = Object.create(Uint8Array.prototype) as Uint8Array;
+    Object.defineProperty(fakeHuge, "byteLength", { value: 2 ** 32 });
+
+    assertThrows(
+      () => {
+        s.addBinary(fakeHuge);
+      },
+      Error,
+      "binary length exceeds",
+    );
+    expect(spy).not.toHaveBeenCalled();
+
+    assertThrows(
+      () => {
+        s.addExt(1, fakeHuge);
+      },
+      Error,
+      "extension data length exceeds",
+    );
+    expect(spy).not.toHaveBeenCalled();
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test("msgpack: Serializer.add rolls back buffer position on errors", () => {
+  const s = new Serializer();
+  s.add("ok");
+  const goodLen = s.getBufferView().byteLength;
+
+  // Symbol inside array
+  assertThrows(() => {
+    s.add([1, 2, Symbol("bad")]);
+  });
+  assertEquals(s.getBufferView().byteLength, goodLen);
+
+  // Cyclic reference
+  const cyclic: Record<string, unknown> = { a: 1 };
+  cyclic.self = cyclic;
+  assertThrows(() => {
+    s.add([1, cyclic]);
+  });
+  assertEquals(s.getBufferView().byteLength, goodLen);
+
+  // Invalid Date inside object
+  assertThrows(() => {
+    s.add({ x: 1, d: new Date(NaN) });
+  });
+  assertEquals(s.getBufferView().byteLength, goodLen);
+
+  // Out-of-range BigInt inside array
+  assertThrows(() => {
+    s.add([1, 2n ** 64n]);
+  });
+  assertEquals(s.getBufferView().byteLength, goodLen);
+
+  // Subsequent writes still produce clean MessagePack
+  s.add(42);
+  const reader = new DataReader(s.getCopy());
+  assertEquals(deserialize(reader), "ok");
+  assertEquals(deserialize(reader), 42);
+  assertEquals(reader.hasMoreData, false);
+
+  // Fixed-size buffer overflow rollback
+  const fixed = new Serializer({
+    bufferSize: 4,
+    automaticallyExtendBuffer: false,
+  });
+  fixed.add(7);
+  assertThrows(() => {
+    fixed.add([1, 2, 3, 4, 5]);
+  });
+  assertEquals(toHexString(fixed.getBufferView()), "07");
+  assertEquals(deserialize(fixed.getBufferView()), 7);
+});
+
+test("msgpack: serialize right-sizes buffer and forwards options", () => {
+  const small = serialize(42);
+  assertEquals(small.byteLength, 1);
+  assertEquals(small.buffer.byteLength, 1);
+
+  const binInt8 = serialize(new Int8Array([-1, -2]), {
+    transferTypedArraysAsBinary: true,
+  });
+  assertEquals(deserialize(binInt8), new Uint8Array([255, 254]));
+
+  // Serializer partial constructor options & getCopy independence
+  const s = new Serializer({ bufferSize: 16 });
+  s.add("abc");
+  const copy = s.getCopy();
+  s.reset();
+  s.add("xyz");
+  assertEquals(deserialize(copy), "abc");
+  assertEquals(deserialize(s.getBufferView()), "xyz");
+
+  // nil (0xc0) intentionally decodes to undefined
+  assertEquals(deserialize(Uint8Array.of(0xc0)), undefined);
+  assertEquals(deserialize(serialize(null)), undefined);
 });

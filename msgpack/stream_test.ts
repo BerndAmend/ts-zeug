@@ -153,3 +153,91 @@ test("DeserializerStream decodes a fragmented array once", async () => {
     reads.mockRestore();
   }
 });
+
+test("DeserializerStream immediately rejects oversized declared lengths", async () => {
+  // Each case sends ONLY a tiny header chunk (< maxMessageSize) declaring a
+  // payload or container that cannot possibly fit within maxMessageSize.
+  const headers: [string, Uint8Array][] = [
+    ["bin_32", Uint8Array.of(0xc6, 0x00, 0x10, 0x00, 0x00)],
+    ["str_32", Uint8Array.of(0xdb, 0x00, 0x10, 0x00, 0x00)],
+    ["ext_32", Uint8Array.of(0xc9, 0x00, 0x00, 0x00, 0x40)],
+    ["array_32", Uint8Array.of(0xdd, 0x00, 0x00, 0x00, 0x40)],
+    ["map_32", Uint8Array.of(0xdf, 0x00, 0x00, 0x00, 0x20)],
+    // fixarray(2) where first element is str_8(61) -> needs at least 1 + 2 + 61 + 1 = 65 bytes
+    ["nested str_8 in fixarray", Uint8Array.of(0x92, 0xd9, 61)],
+  ];
+
+  for (const [label, header] of headers) {
+    const stream = new DeserializerStream(undefined, { maxMessageSize: 64 });
+    const writer = stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    const readPromise = reader.read().catch((err: unknown) => err);
+    const writePromise = writer.write(header).catch((err: unknown) => err);
+    const [readErr, writeErr] = await Promise.all([readPromise, writePromise]);
+    expect(readErr, `${label} should reject on header alone`).toBeInstanceOf(
+      Error,
+    );
+    expect((readErr as Error).message).toContain(
+      "exceeds the configured maximum of 64 bytes",
+    );
+    expect(writeErr).toBeInstanceOf(Error);
+  }
+});
+
+test("DeserializerStream accepts exact maxMessageSize and rejects maxMessageSize + 1", async () => {
+  // fixstr(4) = 5 bytes total
+  const exact = serialize("abcd");
+  assertEquals(exact.byteLength, 5);
+  const okStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(exact.subarray(0, 2));
+      controller.enqueue(exact.subarray(2));
+      controller.close();
+    },
+  });
+  assertEquals(
+    await Array.fromAsync(
+      okStream.pipeThrough(
+        new DeserializerStream(undefined, { maxMessageSize: 5 }),
+      ),
+    ),
+    ["abcd"],
+  );
+
+  // fixstr(5) = 6 bytes total -> rejected with maxMessageSize: 5
+  const tooBig = serialize("abcde");
+  const badStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(tooBig.subarray(0, 1));
+      controller.close();
+    },
+  });
+  await expect(
+    Array.fromAsync(
+      badStream.pipeThrough(
+        new DeserializerStream(undefined, { maxMessageSize: 5 }),
+      ),
+    ),
+  ).rejects.toThrow("exceeds the configured maximum of 5 bytes");
+});
+
+test("DeserializerStream does not over-retain partial buffer on fragmented messages", async () => {
+  const payload = new Uint8Array(1024).fill(0x5a);
+  const encoded = serialize(payload);
+  // Feed in 300-byte chunks so exponential growth allocates more than encoded.byteLength
+  const input = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let i = 0; i < encoded.length; i += 300) {
+        controller.enqueue(encoded.subarray(i, i + 300));
+      }
+      controller.close();
+    },
+  });
+  const results = await Array.fromAsync(
+    input.pipeThrough(new DeserializerStream()),
+  );
+  assertEquals(results.length, 1);
+  const decoded = results[0] as Uint8Array;
+  assertEquals(decoded, payload);
+  assertEquals(decoded.buffer.byteLength, encoded.byteLength);
+});
