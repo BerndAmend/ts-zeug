@@ -589,8 +589,27 @@ test("deserialize: reject unknown property identifier", () => {
 
 test("deserialize: reject reserved packet type", () => {
   const r = new DataReader(new Uint8Array([0x00, 0x00]));
-  const h = mustReadFixedHeader(r);
-  assertThrows(() => m.deserializePacket(h, r));
+  assertThrows(
+    () => m.readFixedHeader(r),
+    Error,
+    "Unknown control packet type",
+  );
+  assertEquals(r.pos, 0);
+
+  const singleByte = new DataReader(new Uint8Array([0x00]));
+  assertThrows(
+    () => m.readFixedHeader(singleByte),
+    Error,
+    "Unknown control packet type",
+  );
+  assertEquals(singleByte.pos, 0);
+
+  assertThrows(() =>
+    m.deserializePacket(
+      { type: m.ControlPacketType.Reserved, flags: 0, length: 0 },
+      new DataReader(new Uint8Array()),
+    ),
+  );
 });
 
 test("deserialize: reject SubAck with non-zero flags", () => {
@@ -699,7 +718,7 @@ test("deserialize: reject CONNECT Will QoS without Will Flag", () => {
   assertThrows(() => m.deserializePacket(h, r), Error, "Will");
 });
 
-test("deserialize: reject CONNECT password without username", () => {
+test("deserialize: allow CONNECT password without username (MQTT 5.0)", () => {
   const r = new DataReader(
     new Uint8Array([
       0x10,
@@ -723,7 +742,9 @@ test("deserialize: reject CONNECT password without username", () => {
     ]),
   );
   const h = mustReadFixedHeader(r);
-  assertThrows(() => m.deserializePacket(h, r), Error, "Password");
+  const packet = m.deserializePacket(h, r) as m.ConnectPacket;
+  assertEquals(packet.username, undefined);
+  assertEquals(packet.password, "x");
 });
 
 test("deserialize: reject duplicate property", () => {
@@ -792,17 +813,34 @@ test("Client.subscribe/unsubscribe throw when not connected", async () => {
   await client.close();
 });
 
-test("serialize: reject password without username", () => {
+test("serialize/deserialize: allow CONNECT password without username (MQTT 5.0)", () => {
   const w = new m.Writer();
-  assertThrows(() =>
-    m.serializeConnectPacket(
-      {
-        type: m.ControlPacketType.Connect,
-        password: "secret",
-      },
-      w,
-    ),
+  const buf = m.serializeConnectPacket(
+    {
+      type: m.ControlPacketType.Connect,
+      password: "secret",
+    },
+    w,
   );
+  const r = new DataReader(buf);
+  const h = mustReadFixedHeader(r);
+  const result = m.deserializePacket(h, r) as m.ConnectPacket;
+  assertEquals(result.username, undefined);
+  assertEquals(result.password, "secret");
+
+  const binPassword = new Uint8Array([0x00, 0x01, 0xff]);
+  const binBuf = m.serializeConnectPacket(
+    {
+      type: m.ControlPacketType.Connect,
+      password: binPassword,
+    },
+    w,
+  );
+  const r2 = new DataReader(binBuf);
+  const h2 = mustReadFixedHeader(r2);
+  const result2 = m.deserializePacket(h2, r2) as m.ConnectPacket;
+  assertEquals(result2.username, undefined);
+  assertEquals(result2.password, binPassword);
 });
 
 test("serialize: reject authentication_data without authentication_method", () => {
@@ -909,15 +947,30 @@ test("serialize: enforce maximum_packet_size including fixed header", () => {
 
 test("Writer: maximumPacketSize setter", () => {
   const w = new m.Writer();
+  assertEquals(w.maximumPacketSize, 268_435_460);
   w.maximumPacketSize = 0;
-  assertEquals(w.maximumPacketSize, 268_435_455);
+  assertEquals(w.maximumPacketSize, 268_435_460);
   w.maximumPacketSize = undefined;
-  assertEquals(w.maximumPacketSize, 268_435_455);
+  assertEquals(w.maximumPacketSize, 268_435_460);
+  w.maximumPacketSize = 268_435_460;
+  assertEquals(w.maximumPacketSize, 268_435_460);
+  w.maximumPacketSize = 0x7fff_ffff;
+  assertEquals(w.maximumPacketSize, 268_435_460);
+  w.maximumPacketSize = 0xffff_ffff;
+  assertEquals(w.maximumPacketSize, 268_435_460);
+  w.maximumPacketSize = 1024;
+  assertEquals(w.maximumPacketSize, 1024);
   assertThrows(() => {
     w.maximumPacketSize = -1;
   });
   assertThrows(() => {
-    w.maximumPacketSize = 268_435_456;
+    w.maximumPacketSize = 0x1_0000_0000;
+  });
+  assertThrows(() => {
+    w.maximumPacketSize = 1.5;
+  });
+  assertThrows(() => {
+    w.maximumPacketSize = Number.NaN;
   });
 });
 
@@ -1056,6 +1109,7 @@ test("the client batches publishes without committing aliases for failed packets
     "WebSocketStream",
     class {
       opened = Promise.resolve({
+        protocol: "mqtt",
         readable: new ReadableStream<Uint8Array>({
           start(controller) {
             sendPacket = (bytes) => {
@@ -1202,7 +1256,7 @@ test("the client batches publishes without committing aliases for failed packets
     );
     assertEquals(packets.at(-1), {
       type: m.ControlPacketType.Disconnect,
-      reason_code: m.DisconnectReasonCode.QoS_not_supported,
+      reason_code: m.DisconnectReasonCode.Protocol_Error,
     });
   } finally {
     vi.unstubAllGlobals();
@@ -1242,6 +1296,7 @@ test("the client rejects denied subscriptions and stops sending on a duplicate C
     "WebSocketStream",
     class {
       opened = Promise.resolve({
+        protocol: "mqtt",
         readable: new ReadableStream<Uint8Array>({
           start(controller) {
             send = (bytes) => {
@@ -1371,6 +1426,7 @@ test("Client rejects empty topic without topic_alias even when topic aliases are
     "WebSocketStream",
     class {
       opened = Promise.resolve({
+        protocol: "mqtt",
         readable: new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(
@@ -1434,6 +1490,7 @@ test("Client.publishMany stops queuing packets after the first error", async () 
     "WebSocketStream",
     class {
       opened = Promise.resolve({
+        protocol: "mqtt",
         readable: new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(m.serializeConnAckPacket({}, new m.Writer()));
@@ -1492,6 +1549,7 @@ test("Client saves assigned_client_id when client_id is an empty string", async 
     "WebSocketStream",
     class {
       opened = Promise.resolve({
+        protocol: "mqtt",
         readable: new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(
@@ -1534,6 +1592,7 @@ test("Client.close does not emit ConnectionClosed when broker closes on DISCONNE
     "WebSocketStream",
     class {
       opened = Promise.resolve({
+        protocol: "mqtt",
         readable: new ReadableStream<Uint8Array>({
           start(controller) {
             closeReadable = () => {
@@ -1604,6 +1663,7 @@ test("Client treats permanent Will and Server_moved CONNACK refusals as non-retr
       "WebSocketStream",
       class {
         opened = Promise.resolve({
+          protocol: "mqtt",
           readable: new ReadableStream<Uint8Array>({
             start(controller) {
               attempts++;
@@ -1646,6 +1706,7 @@ test("Client rejects unexpected AUTH packet without authentication_method and gu
     "WebSocketStream",
     class {
       opened = Promise.resolve({
+        protocol: "mqtt",
         readable: new ReadableStream<Uint8Array>({
           start(controller) {
             send = (bytes) => {
@@ -1732,8 +1793,8 @@ test("connectLowLevel strips IPv6 brackets for TCP and TLS URLs", async () => {
     });
   const tlsSpy = vi
     .spyOn(tls, "connect")
-    .mockImplementation((_port: unknown, host: unknown) => {
-      hosts.push(String(host));
+    .mockImplementation((options: unknown) => {
+      hosts.push((options as { host: string }).host);
       throw new Error("stop-tls");
     });
   try {
@@ -1752,4 +1813,679 @@ test("connectLowLevel strips IPv6 brackets for TCP and TLS URLs", async () => {
     netSpy.mockRestore();
     tlsSpy.mockRestore();
   }
+});
+
+test("serialize/deserialize: maximum_packet_size accepts full uint32 range", () => {
+  const w = new m.Writer();
+  for (const maxSize of [268_435_460, 0x7fff_ffff, 0xffff_ffff]) {
+    const connectBuf = m.serializeConnectPacket(
+      { properties: { maximum_packet_size: maxSize } },
+      w,
+    );
+    const cr = new DataReader(connectBuf);
+    const connectRes = m.deserializePacket(
+      mustReadFixedHeader(cr),
+      cr,
+    ) as m.ConnectPacket;
+    assertEquals(connectRes.properties?.maximum_packet_size, maxSize);
+
+    const connAckBuf = m.serializeConnAckPacket(
+      { properties: { maximum_packet_size: maxSize } },
+      w,
+    );
+    const ar = new DataReader(connAckBuf);
+    const connAckRes = m.deserializePacket(
+      mustReadFixedHeader(ar),
+      ar,
+    ) as m.ConnAckPacket;
+    assertEquals(connAckRes.properties?.maximum_packet_size, maxSize);
+  }
+
+  assertThrows(() =>
+    m.serializeConnectPacket({ properties: { maximum_packet_size: 0 } }, w),
+  );
+  assertThrows(() =>
+    m.serializeConnectPacket(
+      { properties: { maximum_packet_size: 0x1_0000_0000 } },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializeConnAckPacket({ properties: { maximum_packet_size: 0 } }, w),
+  );
+  assertThrows(() =>
+    m.serializeConnAckPacket(
+      { properties: { maximum_packet_size: 0x1_0000_0000 } },
+      w,
+    ),
+  );
+});
+
+test("Writer: finalizeMessageWithPayload checks remaining length and resets pos", () => {
+  const w = new m.Writer();
+  w.beginMessage();
+  w.addUint8(1);
+  // Reject remaining length exceeding 4-byte VBI limit without allocating 256MB.
+  assertThrows(
+    () =>
+      w.finalizeMessageWithPayload(m.ControlPacketType.Publish, 0, {
+        byteLength: 268_435_455,
+      } as Uint8Array),
+    m.PacketSizeExceededError,
+  );
+
+  w.beginMessage();
+  w.addUint8(1);
+  const out = w.finalizeMessageWithPayload(
+    m.ControlPacketType.Publish,
+    0,
+    new Uint8Array(300),
+  );
+  assertEquals(out.length, 3 + 1 + 300);
+  assertEquals(w.pos, m.maxFixedHeaderSize);
+});
+
+test("deserialize: AUTH rejects omitted property length and missing auth method", async () => {
+  // Remaining Length = 0 is valid (Success, no properties).
+  const r0 = new DataReader(Uint8Array.of(0xf0, 0x00));
+  assertEquals(m.deserializePacket(mustReadFixedHeader(r0), r0), {
+    type: m.ControlPacketType.Auth,
+  });
+
+  // Remaining Length = 1 (Reason Code without Property Length) is Malformed_Packet.
+  const readStream = (bytes: Uint8Array) => {
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+    return Array.fromAsync(
+      source.pipeThrough(new TransformStream(new m.DeserializeStream())),
+    );
+  };
+
+  try {
+    await readStream(Uint8Array.of(0xf0, 0x01, 0x18));
+    assert(false, "expected AUTH remaining length 1 to fail");
+  } catch (err) {
+    assert(err instanceof m.MqttProtocolError);
+    assertEquals(err.reason, m.DisconnectReasonCode.Malformed_Packet);
+  }
+
+  // AUTH with Authentication Data (0x16) and no Authentication Method (0x15) is Protocol_Error.
+  try {
+    await readStream(
+      Uint8Array.of(0xf0, 0x06, 0x18, 0x04, 0x16, 0x00, 0x01, 0xaa),
+    );
+    assert(false, "expected AUTH data without method to fail");
+  } catch (err) {
+    assert(err instanceof m.MqttProtocolError);
+    assertEquals(err.reason, m.DisconnectReasonCode.Protocol_Error);
+  }
+});
+
+test("serialize/deserialize: UTF-8 Will Payload allows U+0000 and rejects invalid UTF-8", () => {
+  const w = new m.Writer();
+  const packet: m.ConnectPacket = {
+    type: m.ControlPacketType.Connect,
+    client_id: m.asClientID("c1"),
+    will: {
+      topic: m.asTopic("will/nul"),
+      payload: "hello\u0000world",
+      properties: {
+        payload_format_indicator: m.PayloadFormatIndicator.UTF8,
+      },
+    },
+  };
+  const buf = m.serializeConnectPacket(packet, w);
+  const r = new DataReader(buf);
+  const res = m.deserializePacket(mustReadFixedHeader(r), r) as m.ConnectPacket;
+  assertEquals(res.will?.payload, "hello\u0000world");
+
+  // Mutate payload bytes in wire packet to invalid UTF-8 (0xff 0xfe).
+  const bad = buf.slice();
+  const payloadOffset = bad.length - "hello\u0000world".length;
+  bad[payloadOffset] = 0xff;
+  bad[payloadOffset + 1] = 0xfe;
+  const rBad = new DataReader(bad);
+  const hBad = mustReadFixedHeader(rBad);
+  assertThrows(() => m.deserializePacket(hBad, rBad));
+});
+
+test("DeserializeStream: distinguishes Protocol_Error, Topic_Alias_invalid, and Malformed_Packet", async () => {
+  async function expectReason(
+    bytes: Uint8Array,
+    expected: m.DisconnectReasonCode,
+  ) {
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+    try {
+      await Array.fromAsync(
+        source.pipeThrough(new TransformStream(new m.DeserializeStream())),
+      );
+      assert(false, `expected error with reason 0x${expected.toString(16)}`);
+    } catch (err) {
+      assert(err instanceof m.MqttProtocolError);
+      assertEquals(err.reason, expected);
+    }
+  }
+
+  // Topic Alias = 0 -> Topic_Alias_invalid (0x94)
+  await expectReason(
+    Uint8Array.of(0x30, 0x07, 0x00, 0x01, 0x61, 0x03, 0x23, 0x00, 0x00),
+    m.DisconnectReasonCode.Topic_Alias_invalid,
+  );
+
+  // Packet ID = 0 -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0x40, 0x02, 0x00, 0x00),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // PUBLISH DUP=1 with QoS=0 -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0x38, 0x04, 0x00, 0x01, 0x61, 0x00),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // Duplicate non-repeatable property -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(
+      0x30,
+      0x0c,
+      0x00,
+      0x01,
+      0x61,
+      0x08,
+      0x03,
+      0x00,
+      0x01,
+      0x62,
+      0x03,
+      0x00,
+      0x01,
+      0x62,
+    ),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // Duplicate Subscription Identifier in SUBSCRIBE -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(
+      0x82,
+      0x0b,
+      0x00,
+      0x01,
+      0x04,
+      0x0b,
+      0x01,
+      0x0b,
+      0x02,
+      0x00,
+      0x01,
+      0x61,
+      0x00,
+    ),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // Receive Maximum = 0 -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0x20, 0x06, 0x00, 0x00, 0x03, 0x21, 0x00, 0x00),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // Maximum Packet Size = 0 -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0x20, 0x08, 0x00, 0x00, 0x05, 0x27, 0x00, 0x00, 0x00, 0x00),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // Subscription Identifier = 0 -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0x30, 0x06, 0x00, 0x01, 0x61, 0x02, 0x0b, 0x00),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // Empty SUBSCRIBE payload -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0x82, 0x03, 0x00, 0x01, 0x00),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // Empty UNSUBSCRIBE payload -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0xa2, 0x03, 0x00, 0x01, 0x00),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // No Local = 1 on $share/ -> Protocol_Error (0x82)
+  const shareFilter = new TextEncoder().encode("$share/g/a");
+  await expectReason(
+    Uint8Array.of(
+      0x82,
+      3 + 2 + shareFilter.length + 1,
+      0x00,
+      0x01,
+      0x00,
+      0x00,
+      shareFilter.length,
+      ...shareFilter,
+      0x04,
+    ),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // CONNACK Auth Data without Auth Method -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0x20, 0x07, 0x00, 0x00, 0x04, 0x16, 0x00, 0x01, 0x01),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // CONNACK session_present=true with non-Success -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0x20, 0x03, 0x01, 0x80, 0x00),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // CONNACK maximum_QoS = 2 -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0x20, 0x05, 0x00, 0x00, 0x02, 0x24, 0x02),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // PUBLISH empty topic without topic alias -> Protocol_Error (0x82)
+  await expectReason(
+    Uint8Array.of(0x30, 0x03, 0x00, 0x00, 0x00),
+    m.DisconnectReasonCode.Protocol_Error,
+  );
+
+  // Wire-level syntax violation (reserved packet type 0) -> Malformed_Packet (0x81)
+  await expectReason(
+    Uint8Array.of(0x00, 0x00),
+    m.DisconnectReasonCode.Malformed_Packet,
+  );
+
+  // Wire-level syntax violation (unknown property ID) -> Malformed_Packet (0x81)
+  await expectReason(
+    Uint8Array.of(0x30, 0x05, 0x00, 0x01, 0x61, 0x01, 0x2f),
+    m.DisconnectReasonCode.Malformed_Packet,
+  );
+});
+
+test("serializePubAck/PubRec/PubRel/PubComp omit reason code and properties when omitted or Success", () => {
+  const w = new m.Writer();
+  const pid = 42 as m.PacketIdentifier;
+
+  assertEquals(
+    m.serializePubAckPacket({ packet_identifier: pid }, w),
+    Uint8Array.of(0x40, 0x02, 0x00, 42),
+  );
+  assertEquals(
+    m.serializePubAckPacket(
+      { packet_identifier: pid, reason_code: m.PubAckReasonCode.Success },
+      w,
+    ),
+    Uint8Array.of(0x40, 0x02, 0x00, 42),
+  );
+  assertEquals(
+    m.serializePubRecPacket({ packet_identifier: pid }, w),
+    Uint8Array.of(0x50, 0x02, 0x00, 42),
+  );
+  assertEquals(
+    m.serializePubRelPacket({ packet_identifier: pid }, w),
+    Uint8Array.of(0x62, 0x02, 0x00, 42),
+  );
+  assertEquals(
+    m.serializePubCompPacket({ packet_identifier: pid }, w),
+    Uint8Array.of(0x70, 0x02, 0x00, 42),
+  );
+
+  // Non-success reason code emits reason code + property length 0.
+  assertEquals(
+    m.serializePubAckPacket(
+      {
+        packet_identifier: pid,
+        reason_code: m.PubAckReasonCode.No_matching_subscribers,
+      },
+      w,
+    ),
+    Uint8Array.of(0x40, 0x04, 0x00, 42, 0x10, 0x00),
+  );
+
+  // Success with properties emits reason code 0 + properties.
+  const withProps = m.serializePubAckPacket(
+    { packet_identifier: pid, properties: { reason_string: "ok" } },
+    w,
+  );
+  const r = new DataReader(withProps);
+  assertEquals(m.deserializePacket(mustReadFixedHeader(r), r), {
+    type: m.ControlPacketType.PubAck,
+    packet_identifier: pid,
+    reason_code: m.PubAckReasonCode.Success,
+    properties: { reason_string: "ok" },
+  });
+});
+
+test("serialize/deserialize: empty string properties preserved in CONNACK and DISCONNECT", () => {
+  const w = new m.Writer();
+  const connAck: m.ConnAckPacket = {
+    type: m.ControlPacketType.ConnAck,
+    session_present: false,
+    connect_reason_code: m.ConnectReasonCode.Server_moved,
+    properties: {
+      assigned_client_id: "" as m.ClientID,
+      response_information: "",
+      server_reference: "",
+    },
+  };
+  const caBuf = m.serializeConnAckPacket(connAck, w);
+  const caR = new DataReader(caBuf);
+  assertEquals(m.deserializePacket(mustReadFixedHeader(caR), caR), connAck);
+
+  assertThrows(() =>
+    m.serializeConnAckPacket(
+      {
+        connect_reason_code: m.ConnectReasonCode.Success,
+        properties: { server_reference: "" },
+      },
+      w,
+    ),
+  );
+
+  const disconnect: m.DisconnectPacket = {
+    type: m.ControlPacketType.Disconnect,
+    reason_code: m.DisconnectReasonCode.Use_another_server,
+    properties: { server_reference: "" },
+  };
+  const dcBuf = m.serializeDisconnectPacket(disconnect, w);
+  const dcR = new DataReader(dcBuf);
+  assertEquals(m.deserializePacket(mustReadFixedHeader(dcR), dcR), disconnect);
+});
+
+test("serialize: validates flags, QoS, payload_format_indicator, reason codes, topics, and PingReq/PingResp", () => {
+  const w = new m.Writer();
+  const pid = 1 as m.PacketIdentifier;
+
+  // Flags range 0..0xf
+  for (const badFlags of [-1, 16, 1.5, Number.NaN]) {
+    w.beginMessage();
+    assertThrows(() =>
+      w.finalizeMessage(m.ControlPacketType.PingReq, badFlags),
+    );
+    w.beginMessage();
+    assertThrows(() =>
+      w.finalizeMessageWithPayload(
+        m.ControlPacketType.Publish,
+        badFlags,
+        new Uint8Array(1),
+      ),
+    );
+  }
+
+  // QoS range 0..2
+  for (const badQos of [-1, 3, 4, 1.5]) {
+    const qos = badQos as unknown as m.QoS;
+    assertThrows(() =>
+      m.serializeConnectPacket({ will: { topic: m.asTopic("a"), qos } }, w),
+    );
+    assertThrows(() =>
+      m.serializePublishPacket(
+        { topic: m.asTopic("a"), qos, packet_identifier: pid },
+        w,
+      ),
+    );
+    assertThrows(() =>
+      m.serializeSubscribePacket(
+        {
+          packet_identifier: pid,
+          subscriptions: [{ topic: m.asTopicFilter("a"), qos }],
+        },
+        w,
+      ),
+    );
+  }
+
+  // payload_format_indicator range 0..1
+  for (const badPfi of [-1, 2, 1.5]) {
+    const pfi = badPfi as unknown as m.PayloadFormatIndicator;
+    assertThrows(() =>
+      m.serializeConnectPacket(
+        {
+          will: {
+            topic: m.asTopic("a"),
+            properties: { payload_format_indicator: pfi },
+          },
+        },
+        w,
+      ),
+    );
+    assertThrows(() =>
+      m.serializePublishPacket(
+        {
+          topic: m.asTopic("a"),
+          properties: { payload_format_indicator: pfi },
+        },
+        w,
+      ),
+    );
+  }
+
+  // Invalid reason codes across all packet types
+  assertThrows(() =>
+    m.serializeConnAckPacket(
+      { connect_reason_code: 0x05 as unknown as m.ConnectReasonCode },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializePubAckPacket(
+      {
+        packet_identifier: pid,
+        reason_code: 0x05 as unknown as m.PubAckReasonCode,
+      },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializePubRecPacket(
+      {
+        packet_identifier: pid,
+        reason_code: 0x05 as unknown as m.PubRecReasonCode,
+      },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializePubRelPacket(
+      {
+        packet_identifier: pid,
+        reason_code: 0x05 as unknown as m.PubRelReasonCode,
+      },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializePubCompPacket(
+      {
+        packet_identifier: pid,
+        reason_code: 0x05 as unknown as m.PubCompReasonCode,
+      },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializeSubAckPacket(
+      {
+        packet_identifier: pid,
+        reason_codes: [0x05 as unknown as m.SubAckReasonCode],
+      },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializeUnsubAckPacket(
+      {
+        packet_identifier: pid,
+        reason_codes: [0x05 as unknown as m.UnsubAckReasonCode],
+      },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializeDisconnectPacket(
+      { reason_code: 0x05 as unknown as m.DisconnectReasonCode },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializeAuthPacket(
+      { reason_code: 0x05 as unknown as m.AuthReasonCode },
+      w,
+    ),
+  );
+
+  // Topics & filters validated with asTopic / asTopicFilter
+  assertThrows(() =>
+    m.serializeConnectPacket({ will: { topic: "a/+" as m.Topic } }, w),
+  );
+  assertThrows(() =>
+    m.serializeConnectPacket(
+      {
+        will: {
+          topic: m.asTopic("a"),
+          properties: { response_topic: "a/#" as m.Topic },
+        },
+      },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializePublishPacket(
+      {
+        topic: m.asTopic("a"),
+        properties: { response_topic: "a/+" as m.Topic },
+      },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializeSubscribePacket(
+      {
+        packet_identifier: pid,
+        subscriptions: [{ topic: "a/#/b" as m.TopicFilter }],
+      },
+      w,
+    ),
+  );
+  assertThrows(() =>
+    m.serializeUnsubscribePacket(
+      {
+        packet_identifier: pid,
+        topic_filters: ["a/#/b" as m.TopicFilter],
+      },
+      w,
+    ),
+  );
+
+  // serialize() PingReq / PingResp check maximumPacketSize and return fresh copies
+  const pingReq = m.serialize({ type: m.ControlPacketType.PingReq }, w);
+  assert(pingReq !== m.PingReqMessage);
+  pingReq[0] = 0;
+  assertEquals(m.PingReqMessage[0], 0xc0);
+
+  const pingResp = m.serialize({ type: m.ControlPacketType.PingResp }, w);
+  assert(pingResp !== m.PingRespMessage);
+  pingResp[0] = 0;
+  assertEquals(m.PingRespMessage[0], 0xd0);
+
+  w.maximumPacketSize = 1;
+  assertThrows(
+    () => m.serialize({ type: m.ControlPacketType.PingReq }, w),
+    m.PacketSizeExceededError,
+  );
+  assertThrows(
+    () => m.serialize({ type: m.ControlPacketType.PingResp }, w),
+    m.PacketSizeExceededError,
+  );
+});
+
+test("TopicAliasMapper: validates maximum and maintains bijection on commitPublish", () => {
+  const mapper = new m.TopicAliasMapper();
+  for (const bad of [-1, 1.5, 65536, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assertThrows(() => {
+      mapper.maximum = bad;
+    }, RangeError);
+  }
+  mapper.maximum = 0;
+  mapper.commitPublish("a", { topic_alias: 1 });
+  assertEquals(mapper.previewPublish("a"), undefined);
+
+  mapper.maximum = 2;
+  mapper.commitPublish("", { topic_alias: 1 });
+  assertThrows(() => {
+    mapper.commitPublish("a", { topic_alias: 0 });
+  }, RangeError);
+  assertThrows(() => {
+    mapper.commitPublish("a", { topic_alias: 3 });
+  }, RangeError);
+
+  // Remap "a" from alias 1 to alias 2 without leaving stale alias 1 -> "a".
+  mapper.commitPublish("a", { topic_alias: 1 });
+  mapper.commitPublish("a", { topic_alias: 2 });
+  assertEquals(mapper.previewPublish("a"), { topic: "", topic_alias: 2 });
+  // Next topic should claim freed alias 1 rather than overwriting alias 2.
+  const bPreview = mapper.previewPublish("b");
+  assertEquals(bPreview, { topic_alias: 1 });
+  assert(bPreview);
+  mapper.commitPublish("b", bPreview);
+  assertEquals(mapper.previewPublish("a"), { topic: "", topic_alias: 2 });
+  assertEquals(mapper.previewPublish("b"), { topic: "", topic_alias: 1 });
+});
+
+test("deserializeDisconnectPacket and deserializeAuthPacket enforce framing on multi-packet buffers", () => {
+  const w = new m.Writer();
+  const dc = m.serializeDisconnectPacket({}, w);
+  const auth = m.serializeAuthPacket({}, w);
+  const ping = m.PingReqMessage;
+
+  const combined = new Uint8Array(dc.length + auth.length + ping.length);
+  combined.set(dc, 0);
+  combined.set(auth, dc.length);
+  combined.set(ping, dc.length + auth.length);
+
+  const r = new DataReader(combined);
+  assertEquals(m.deserializeDisconnectPacket(mustReadFixedHeader(r), r), {
+    type: m.ControlPacketType.Disconnect,
+  });
+  assertEquals(m.deserializeAuthPacket(mustReadFixedHeader(r), r), {
+    type: m.ControlPacketType.Auth,
+  });
+  assertEquals(m.deserializePacket(mustReadFixedHeader(r), r), {
+    type: m.ControlPacketType.PingReq,
+  });
+  assert(!r.hasMoreData);
+
+  // Trailing byte inside DISCONNECT length is rejected.
+  const badDc = new DataReader(Uint8Array.of(0xe0, 0x03, 0x00, 0x00, 0xff));
+  assertThrows(() =>
+    m.deserializeDisconnectPacket(mustReadFixedHeader(badDc), badDc),
+  );
+
+  // Trailing byte inside AUTH length is rejected.
+  const badAuth = new DataReader(Uint8Array.of(0xf0, 0x03, 0x00, 0x00, 0xff));
+  assertThrows(() =>
+    m.deserializeAuthPacket(mustReadFixedHeader(badAuth), badAuth),
+  );
+});
+
+test("PayloadFormatIndicator is a runtime enum", () => {
+  assertEquals(typeof m.PayloadFormatIndicator, "object");
+  assertEquals(m.PayloadFormatIndicator.Binary, 0);
+  assertEquals(m.PayloadFormatIndicator.UTF8, 1);
 });

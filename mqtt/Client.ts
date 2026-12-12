@@ -6,10 +6,11 @@
  * @copyright 2023-2026 Bernd Amend
  */
 import { abortable, deadline, delay } from "../helper/mod.ts";
-import { streamifyWebSocket } from "../helper/websocket.ts";
+import { WebSocketSink, WebSocketSource } from "../helper/websocket.ts";
 import {
   type AllPacket,
   type AuthPacket,
+  AuthReasonCode,
   type ConnAckPacket,
   type ConnectPacket,
   ConnectReasonCode,
@@ -51,7 +52,6 @@ import {
   type CustomPackets,
   CustomPacketType,
 } from "./ClientSource.ts";
-import { TopicAliasMapper } from "./TopicAliasMapper.ts";
 
 /**
  * Configuration properties for the MQTT Client.
@@ -153,6 +153,120 @@ export type LowLevelConnection = {
   writable: WritableStream<string | ArrayBufferView | ArrayBufferLike | Blob>;
 };
 
+const SUPPORTED_PROTOCOLS = new Set([
+  "ws:",
+  "wss:",
+  "tcp:",
+  "mqtt:",
+  "tls:",
+  "mqtts:",
+  "unix:",
+]);
+
+function parseAddress(address: URL | string): URL {
+  const url = typeof address === "string" ? new URL(address) : address;
+  if (!SUPPORTED_PROTOCOLS.has(url.protocol)) {
+    throw new Error(`Unsupported protocol ${url.protocol}`);
+  }
+  return url;
+}
+
+function connectWebSocketFallback(
+  url: string,
+  ts: TransformStream<Uint8Array<ArrayBuffer>, AllPacket>,
+  signal?: AbortSignal,
+): Promise<LowLevelConnection> {
+  return new Promise<LowLevelConnection>((resolve, reject) => {
+    try {
+      signal?.throwIfAborted();
+    } catch (error: unknown) {
+      reject(
+        Error.isError(error)
+          ? error
+          : new DOMException("WebSocket opening was aborted", "AbortError"),
+      );
+      return;
+    }
+
+    const ws = new WebSocket(url, "mqtt");
+    ws.binaryType = "arraybuffer";
+    let settled = false;
+
+    const cleanup = () => {
+      ws.removeEventListener("open", onOpen);
+      ws.removeEventListener("error", onError);
+      ws.removeEventListener("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (error: Error, closeSocket = true) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (closeSocket) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      reject(error);
+    };
+
+    const onOpen = () => {
+      if (settled) return;
+      if (ws.protocol !== "mqtt") {
+        fail(
+          new Error(
+            `WebSocket server did not select the 'mqtt' subprotocol (got '${ws.protocol}')`,
+          ),
+        );
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve({
+        readable: new ReadableStream(new WebSocketSource(ws)).pipeThrough(ts),
+        writable: new WritableStream(new WebSocketSink(ws)),
+      });
+    };
+
+    const onError = () => {
+      fail(new Error("The WebSocket errored!"));
+    };
+
+    const onClose = () => {
+      fail(new Error("The connection was closed!"), false);
+    };
+
+    const onAbort = () => {
+      const reason: unknown = signal?.reason;
+      fail(
+        Error.isError(reason)
+          ? reason
+          : new DOMException("WebSocket opening was aborted", "AbortError"),
+      );
+    };
+
+    if (ws.readyState === WebSocket.OPEN) {
+      onOpen();
+      return;
+    }
+    if (
+      ws.readyState === WebSocket.CLOSING ||
+      ws.readyState === WebSocket.CLOSED
+    ) {
+      onClose();
+      return;
+    }
+
+    ws.addEventListener("open", onOpen);
+    ws.addEventListener("error", onError);
+    ws.addEventListener("close", onClose);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * You may also want to have a look at the Client
  */
@@ -167,14 +281,12 @@ export async function connectLowLevel(
 ): Promise<LowLevelConnection> {
   const signal = options?.signal;
   signal?.throwIfAborted();
+  const url = parseAddress(address);
   const ts = new TransformStream<Uint8Array<ArrayBuffer>, AllPacket>(
     new DeserializeStream(options),
   );
 
-  if (typeof address === "string") {
-    address = new URL(address);
-  }
-  if (address.protocol === "ws:" || address.protocol === "wss:") {
+  if (url.protocol === "ws:" || url.protocol === "wss:") {
     const WebSocketStreamCtor = (
       globalThis as unknown as {
         WebSocketStream?: new (
@@ -184,6 +296,7 @@ export async function connectLowLevel(
           closed?: Promise<unknown>;
           close?(): void;
           opened: Promise<{
+            protocol?: string;
             readable: ReadableStream<Uint8Array | string>;
             writable: WritableStream<Uint8Array | string>;
           }>;
@@ -191,13 +304,9 @@ export async function connectLowLevel(
       }
     ).WebSocketStream;
     if (typeof WebSocketStreamCtor === "undefined") {
-      const conn = streamifyWebSocket(address.toString(), "mqtt", signal);
-      return {
-        readable: conn.readable.pipeThrough(ts),
-        writable: conn.writable,
-      };
+      return await connectWebSocketFallback(url.toString(), ts, signal);
     }
-    const wss = new WebSocketStreamCtor(address.toString(), {
+    const wss = new WebSocketStreamCtor(url.toString(), {
       protocols: ["mqtt"],
       signal,
     });
@@ -208,14 +317,20 @@ export async function connectLowLevel(
       wss.close?.();
       throw error;
     });
+    if (conn.protocol !== "mqtt") {
+      wss.close?.();
+      throw new Error(
+        `WebSocket server did not select the 'mqtt' subprotocol (got '${conn.protocol ?? ""}')`,
+      );
+    }
     return {
       readable: (conn.readable as ReadableStream<Uint8Array>).pipeThrough(ts),
       writable: conn.writable,
     };
   }
-  if (address.protocol === "tcp:" || address.protocol === "mqtt:") {
-    const port = address.port === "" ? 1883 : Number.parseInt(address.port);
-    const host = address.hostname.replace(/^\[|\]$/g, "");
+  if (url.protocol === "tcp:" || url.protocol === "mqtt:") {
+    const port = url.port === "" ? 1883 : Number.parseInt(url.port);
+    const host = url.hostname.replace(/^\[|\]$/g, "");
     // Imported via `#socket` so browser bundles resolve to the browser stub.
     const { connectTcp } = await import("../helper/socket.ts");
     const conn = await connectTcp(host, port, signal);
@@ -224,9 +339,9 @@ export async function connectLowLevel(
       writable: conn.writable,
     };
   }
-  if (address.protocol === "tls:" || address.protocol === "mqtts:") {
-    const port = address.port === "" ? 8883 : Number.parseInt(address.port);
-    const host = address.hostname.replace(/^\[|\]$/g, "");
+  if (url.protocol === "tls:" || url.protocol === "mqtts:") {
+    const port = url.port === "" ? 8883 : Number.parseInt(url.port);
+    const host = url.hostname.replace(/^\[|\]$/g, "");
     const { connectTls } = await import("../helper/socket.ts");
     const conn = await connectTls(host, port, signal);
     return {
@@ -234,16 +349,16 @@ export async function connectLowLevel(
       writable: conn.writable,
     };
   }
-  if (address.protocol === "unix:") {
+  if (url.protocol === "unix:") {
     const { connectUnix } = await import("../helper/socket.ts");
-    const conn = await connectUnix(address.pathname, signal);
+    const conn = await connectUnix(url.pathname, signal);
     return {
       readable: conn.readable.pipeThrough(ts),
       writable: conn.writable,
     };
   }
 
-  throw new Error(`Unsupported protocol ${address.protocol}`);
+  throw new Error(`Unsupported protocol ${url.protocol}`);
 }
 
 const MAX_WRITE_BATCH_BYTES = 256 * 1024;
@@ -260,6 +375,9 @@ class PacketWriter {
   #active?: WriteBatch;
   #failure?: Error;
   #finalWrite?: Promise<void>;
+  #closing?: Promise<void>;
+  #closedCleanly = false;
+  #aborted = false;
 
   constructor(
     private readonly transport: WritableStreamDefaultWriter,
@@ -267,17 +385,47 @@ class PacketWriter {
   ) {}
 
   get canWrite(): boolean {
-    return this.#failure === undefined && this.#finalWrite === undefined;
+    return (
+      this.#failure === undefined &&
+      this.#finalWrite === undefined &&
+      this.#closing === undefined
+    );
   }
 
   /** Queues the final packet after existing writes and seals the queue. */
   finish(bytes: Uint8Array): Promise<void> {
-    return (this.#finalWrite ??= this.write(bytes));
+    if (!this.#finalWrite) {
+      this.#finalWrite = this.write(bytes);
+      void this.#finalWrite.catch(() => undefined);
+    }
+    return this.#finalWrite;
+  }
+
+  /** Flushes queued writes and closes the underlying transport gracefully. */
+  close(): Promise<void> {
+    if (this.#failure) return Promise.resolve();
+    if (!this.#closing) {
+      this.#closing = this.#closeTransport();
+      void this.#closing.catch(() => undefined);
+    }
+    return this.#closing;
+  }
+
+  async #closeTransport(): Promise<void> {
+    while (this.#active || this.#pending) {
+      await (this.#active?.promise ?? this.#pending?.promise);
+    }
+    if (this.#failure || this.#aborted) return;
+    await this.transport.close();
+    this.#closedCleanly = true;
+    this.#failure ??= new Error("The MQTT transport closed");
   }
 
   write(bytes: Uint8Array): Promise<void> {
     if (this.#failure) throw this.#failure;
-    if (this.#finalWrite) throw new Error("The MQTT transport is closing");
+    if (this.#finalWrite || this.#closing) {
+      throw new Error("The MQTT transport is closing");
+    }
     let batch = this.#pending;
     if (batch) {
       if (batch.byteLength + bytes.byteLength > MAX_QUEUED_BYTES) {
@@ -301,8 +449,9 @@ class PacketWriter {
   }
 
   stop(error = new Error("The MQTT transport closed")): void {
-    if (this.#failure) return;
-    this.#failure = error;
+    if (this.#aborted || this.#closedCleanly) return;
+    this.#aborted = true;
+    this.#failure ??= error;
     this.#pending?.reject(error);
     this.#pending = undefined;
     this.#active?.reject(error);
@@ -372,16 +521,132 @@ export type ClientConnectPacket = Omit<ConnectPacket, "type" | "will"> & {
   will?: QoS0<NonNullable<ConnectPacket["will"]>>;
 };
 
+type ClientPublishProperties = Omit<
+  NonNullable<PublishPacket["properties"]>,
+  "subscription_identifier"
+> & { subscription_identifier?: never };
+
 /** PUBLISH settings for the QoS 0 client. */
 export type ClientPublishPacket = QoS0<
-  Omit<MakeSerializePacketType<PublishPacket>, "packet_identifier" | "dup">
-> & { packet_identifier?: never; dup?: false };
+  Omit<
+    MakeSerializePacketType<PublishPacket>,
+    "packet_identifier" | "dup" | "properties"
+  >
+> & {
+  packet_identifier?: never;
+  dup?: false;
+  properties?: ClientPublishProperties;
+};
 
 /** SUBSCRIBE settings for the QoS 0 client. */
 export type ClientSubscribePacket = Omit<
   SubscribePacket,
   "type" | "packet_identifier" | "subscriptions"
 > & { subscriptions: QoS0<SubscribePacket["subscriptions"][number]>[] };
+
+const CLIENT_DISCONNECT_REASON_CODES = new Set<DisconnectReasonCode>([
+  DisconnectReasonCode.Normal_disconnection,
+  DisconnectReasonCode.Disconnect_with_Will_Message,
+  DisconnectReasonCode.Unspecified_error,
+  DisconnectReasonCode.Malformed_Packet,
+  DisconnectReasonCode.Protocol_Error,
+  DisconnectReasonCode.Implementation_specific_error,
+  DisconnectReasonCode.Topic_Name_invalid,
+  DisconnectReasonCode.Receive_Maximum_exceeded,
+  DisconnectReasonCode.Topic_Alias_invalid,
+  DisconnectReasonCode.Packet_too_large,
+  DisconnectReasonCode.Message_rate_too_high,
+  DisconnectReasonCode.Quota_exceeded,
+  DisconnectReasonCode.Payload_format_invalid,
+  DisconnectReasonCode.Retain_not_supported,
+  DisconnectReasonCode.Maximum_connect_time,
+  DisconnectReasonCode.Subscription_Identifiers_not_supported,
+  DisconnectReasonCode.Wildcard_Subscriptions_not_supported,
+]);
+
+type NegotiatedConnectParams = {
+  authenticationMethod?: string;
+  topicAliasMaximum: number;
+  cleanStart: boolean;
+  sessionExpiryInterval: number;
+  keepalive: number;
+  maximumPacketSize?: number;
+};
+
+/**
+ * Tracks outgoing topic aliases for one connection while keeping caller-chosen
+ * explicit aliases isolated from automatic LRU topic aliasing.
+ */
+class OutgoingAliasState {
+  #maximum = 0;
+  #reserved = new Set<number>();
+  // First entry is least recently used; never contains any alias in #reserved.
+  #aliasToTopic = new Map<number, string>();
+  #topicToAlias = new Map<string, number>();
+  #nextAlias = 1;
+  #lastAlias?: number;
+
+  get maximum(): number {
+    return this.#maximum;
+  }
+
+  reset(maximum: number): void {
+    this.#maximum = maximum;
+    this.#reserved.clear();
+    this.#aliasToTopic.clear();
+    this.#topicToAlias.clear();
+    this.#nextAlias = 1;
+    this.#lastAlias = undefined;
+  }
+
+  reserveExplicit(alias: number): void {
+    this.#reserved.add(alias);
+    const existingTopic = this.#aliasToTopic.get(alias);
+    if (existingTopic !== undefined) {
+      this.#aliasToTopic.delete(alias);
+      this.#topicToAlias.delete(existingTopic);
+      if (this.#lastAlias === alias) this.#lastAlias = undefined;
+    }
+  }
+
+  previewPublish(
+    topic: string,
+  ): { topic?: ""; topic_alias: number } | undefined {
+    if (this.#maximum === 0 || topic === "") return undefined;
+    const existing = this.#topicToAlias.get(topic);
+    if (existing !== undefined) return { topic: "", topic_alias: existing };
+    if (this.#aliasToTopic.size + this.#reserved.size < this.#maximum) {
+      while (
+        this.#nextAlias <= this.#maximum &&
+        (this.#reserved.has(this.#nextAlias) ||
+          this.#aliasToTopic.has(this.#nextAlias))
+      ) {
+        this.#nextAlias++;
+      }
+      if (this.#nextAlias <= this.#maximum) {
+        return { topic_alias: this.#nextAlias };
+      }
+    }
+    const lruAlias = this.#aliasToTopic.keys().next().value;
+    return lruAlias === undefined ? undefined : { topic_alias: lruAlias };
+  }
+
+  commitPublish(
+    topic: string,
+    preview: { topic?: ""; topic_alias: number },
+  ): void {
+    const alias = preview.topic_alias;
+    if (preview.topic === "" && alias === this.#lastAlias) return;
+    const previous = this.#aliasToTopic.get(alias);
+    if (previous !== topic) {
+      if (previous !== undefined) this.#topicToAlias.delete(previous);
+      this.#topicToAlias.set(topic, alias);
+    }
+    this.#aliasToTopic.delete(alias);
+    this.#aliasToTopic.set(alias, topic);
+    this.#lastAlias = alias;
+  }
+}
 
 function assertQoS0(qos?: QoS): void {
   if (qos !== undefined && qos !== QoS.At_most_once_delivery) {
@@ -398,23 +663,35 @@ function assertQoS0(qos?: QoS): void {
 export class Client implements AsyncDisposable {
   #writer = new Writer();
   #writable?: PacketWriter;
+  #closingWriter?: PacketWriter;
   #connectPacket: ClientConnectPacket;
+  #negotiatedConnect?: NegotiatedConnectParams;
   #connectAck?: ConnAckPacket;
   #messageHandlerPromise?: Promise<void>;
   #closing?: Promise<void>;
   #reconnectAbort = new AbortController();
   #source = new ClientSource();
   #readable = new ReadableStream<AllPacket | CustomPackets>(this.#source);
-  #outgoingAliasMapper = new TopicAliasMapper();
+  #outgoingAliases = new OutgoingAliasState();
   #incomingAliasToTopic = new Map<number, Topic>();
   #nextPacketIdentifier = 1;
   #freePacketIdentifiers: PacketIdentifier[] = [];
   #pendingReplies = new Map<
     number,
     PromiseWithResolvers<AllPacket> & {
-      expected: ControlPacketType;
+      expected: ControlPacketType.SubAck | ControlPacketType.UnsubAck;
+      count: number;
     }
   >();
+
+  #enqueue(packet: AllPacket | CustomPackets): void {
+    if (this.#closing !== undefined) return;
+    this.#source.enqueue(packet);
+  }
+
+  #shouldContinueReading(signal: AbortSignal): boolean {
+    return !signal.aborted && this.#closing === undefined;
+  }
 
   #allocatePacketIdentifier(): PacketIdentifier {
     const free = this.#freePacketIdentifiers.pop();
@@ -438,10 +715,15 @@ export class Client implements AsyncDisposable {
 
   async #request(
     expected: ControlPacketType.SubAck | ControlPacketType.UnsubAck,
+    count: number,
     write: (id: PacketIdentifier) => Promise<void>,
   ): Promise<AllPacket> {
     const id = this.#allocatePacketIdentifier();
-    const pending = { ...Promise.withResolvers<AllPacket>(), expected };
+    const pending = {
+      ...Promise.withResolvers<AllPacket>(),
+      expected,
+      count,
+    };
     // The corresponding write might fail synchronously.
     void pending.promise.catch(() => undefined);
     this.#pendingReplies.set(id, pending);
@@ -542,35 +824,88 @@ export class Client implements AsyncDisposable {
     });
   }
 
+  #validateClientDisconnectPacket(
+    packet: MakeSerializePacketType<DisconnectPacket>,
+  ): void {
+    const reason =
+      packet.reason_code ?? DisconnectReasonCode.Normal_disconnection;
+    if (!CLIENT_DISCONNECT_REASON_CODES.has(reason)) {
+      throw new Error(
+        `Disconnect reason code ${reason} is not permitted for a client`,
+      );
+    }
+    if (packet.properties?.server_reference !== undefined) {
+      throw new Error(
+        "server_reference is not permitted in a client DISCONNECT packet",
+      );
+    }
+    const disconnectExpiry = packet.properties?.session_expiry_interval;
+    const connectExpiry =
+      this.#negotiatedConnect?.sessionExpiryInterval ??
+      this.#connectPacket.properties?.session_expiry_interval ??
+      0;
+    if (
+      disconnectExpiry !== undefined &&
+      disconnectExpiry !== 0 &&
+      connectExpiry === 0
+    ) {
+      throw new Error(
+        "Cannot set a non-zero session_expiry_interval in DISCONNECT when CONNECT session_expiry_interval was 0",
+      );
+    }
+  }
+
   /**
    * Closes the connection to the MQTT server.
    * If the connection was closed successfully, the readable stream is closed.
    * @param disconnectPacket optional disconnect packet to send to the server
    * @returns when the connection was closed
    */
-  async close(disconnectPacket?: DisconnectPacket) {
+  async close(disconnectPacket?: MakeSerializePacketType<DisconnectPacket>) {
     const handler = this.#messageHandlerPromise;
     if (!handler) return;
-    this.#closing ??= this.#disconnect(handler, disconnectPacket);
+    if (!this.#closing) {
+      let serializedDisconnect: Uint8Array | undefined;
+      if (disconnectPacket !== undefined) {
+        this.#validateClientDisconnectPacket(disconnectPacket);
+        serializedDisconnect = serializeDisconnectPacket(
+          disconnectPacket,
+          this.#writer,
+        );
+      } else if (this.#writable && this.#connectAck) {
+        serializedDisconnect = serializeDisconnectPacket({}, this.#writer);
+      }
+      this.#closing = this.#disconnect(handler, serializedDisconnect);
+    }
     await this.#closing;
   }
 
   async #disconnect(
     handler: Promise<void>,
-    packet?: DisconnectPacket,
+    serializedDisconnect?: Uint8Array,
   ): Promise<void> {
     this.#source.enqueue({ type: CustomPacketType.CloseLocally });
     const writer = this.#writable;
+    const shouldCloseGracefully =
+      writer !== undefined &&
+      this.#connectAck !== undefined &&
+      serializedDisconnect !== undefined;
+    if (shouldCloseGracefully) {
+      this.#closingWriter = writer;
+    }
+    let closedGracefully = false;
     try {
-      if (writer && this.#connectAck) {
-        await deadline(
-          writer.finish(serializeDisconnectPacket(packet ?? {}, this.#writer)),
-          1000,
-        );
+      if (shouldCloseGracefully) {
+        await deadline(writer.finish(serializedDisconnect), 1000);
+        await deadline(writer.close(), 1000);
+        closedGracefully = true;
       }
     } catch {
-      // The transport can close before sending DISCONNECT.
+      // The transport can close or time out while sending DISCONNECT.
     } finally {
+      if (!closedGracefully) {
+        writer?.stop();
+      }
       this.#reconnectAbort.abort();
     }
     await handler;
@@ -584,6 +919,7 @@ export class Client implements AsyncDisposable {
     );
     this.#messageHandlerPromise = undefined;
     this.#closing = undefined;
+    this.#closingWriter = undefined;
   }
 
   /**
@@ -630,6 +966,19 @@ export class Client implements AsyncDisposable {
     }
   }
 
+  #isPermanentDisconnectReason(code?: DisconnectReasonCode): boolean {
+    switch (code) {
+      case DisconnectReasonCode.Not_authorized:
+      case DisconnectReasonCode.Session_taken_over:
+      case DisconnectReasonCode.Administrative_action:
+      case DisconnectReasonCode.Use_another_server:
+      case DisconnectReasonCode.Server_moved:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   /**
    * Decides whether the client should reconnect and waits for the configured
    * delay. The wait is aborted when {@link Client.close} is called.
@@ -651,46 +1000,85 @@ export class Client implements AsyncDisposable {
 
   async #handleMessages(signal: AbortSignal) {
     do {
+      let parsedAddress: URL;
+      let handshakeTimeout: AbortSignal;
+      let connectBytes: Uint8Array;
+      let negotiated: NegotiatedConnectParams;
+      try {
+        parsedAddress = parseAddress(this.address);
+        const connectTimeout =
+          this.properties?.connectTimeout ??
+          DefaultClientProperties.connectTimeout;
+        if (!Number.isFinite(connectTimeout) || connectTimeout < 0) {
+          throw new RangeError(
+            `Invalid connectTimeout: ${connectTimeout}, must be a non-negative finite number`,
+          );
+        }
+        handshakeTimeout = AbortSignal.timeout(connectTimeout);
+        assertQoS0(this.#connectPacket.will?.qos);
+        this.#writer.maximumPacketSize = undefined;
+        connectBytes = serializeConnectPacket(
+          this.#connectPacket,
+          this.#writer,
+        );
+        negotiated = {
+          authenticationMethod:
+            this.#connectPacket.properties?.authentication_method,
+          topicAliasMaximum:
+            this.#connectPacket.properties?.topic_alias_maximum ?? 0,
+          cleanStart: this.#connectPacket.clean_start ?? true,
+          sessionExpiryInterval:
+            this.#connectPacket.properties?.session_expiry_interval ?? 0,
+          keepalive: this.#connectPacket.keepalive ?? 0,
+          maximumPacketSize:
+            this.#connectPacket.properties?.maximum_packet_size,
+        };
+      } catch (error: unknown) {
+        if (!signal.aborted && !this.#closing) {
+          this.#enqueue({
+            type: CustomPacketType.FailedConnectionAttempt,
+            msg: Error.isError(error)
+              ? error
+              : new Error("Invalid MQTT client configuration", {
+                  cause: error,
+                }),
+          });
+        }
+        return;
+      }
+
       const attempt = new AbortController();
       const attemptSignal = AbortSignal.any([signal, attempt.signal]);
       let reader: ReadableStreamDefaultReader<AllPacket> | undefined;
       let writer: PacketWriter | undefined;
       let pingTimer: ReturnType<typeof setInterval> | undefined;
+      let pingResponseTimer: ReturnType<typeof setTimeout> | undefined;
+      let receivedSuccessConnAck = false;
+      let permanentDisconnect: DisconnectPacket | undefined;
       try {
-        const handshakeTimeout = AbortSignal.timeout(
-          this.properties?.connectTimeout ??
-            DefaultClientProperties.connectTimeout,
-        );
         const handshake = AbortSignal.any([attemptSignal, handshakeTimeout]);
-        const connection = await connectLowLevel(this.address, {
+        const connection = await connectLowLevel(parsedAddress, {
           publishDeserializeOptions: this.properties?.publishDeserializeOptions,
-          maximumPacketSize:
-            this.#connectPacket.properties?.maximum_packet_size,
+          maximumPacketSize: negotiated.maximumPacketSize,
           signal: handshake,
         });
         reader = connection.readable.getReader();
         writer = new PacketWriter(connection.writable.getWriter(), (error) => {
           if (this.#connectAck && !this.#closing && !attemptSignal.aborted) {
-            this.#source.enqueue({ type: CustomPacketType.Error, msg: error });
+            this.#enqueue({ type: CustomPacketType.Error, msg: error });
             attempt.abort(error);
           }
         });
-        this.#writer.maximumPacketSize = undefined;
-        assertQoS0(this.#connectPacket.will?.qos);
-        await abortable(
-          writer.write(
-            serializeConnectPacket(this.#connectPacket, this.#writer),
-          ),
-          handshake,
-        );
+        this.#negotiatedConnect = negotiated;
+        await abortable(writer.write(connectBytes), handshake);
         this.#writable = writer;
-        const ack = await this.#readConnAck(reader, handshake);
+        const ack = await this.#readConnAck(reader, handshake, negotiated);
         if (ack.connect_reason_code !== ConnectReasonCode.Success) {
           const permanent = this.#isPermanentConnectionRefusal(
             ack.connect_reason_code,
           );
-          this.#source.enqueue(ack);
-          this.#source.enqueue({
+          this.#enqueue(ack);
+          this.#enqueue({
             type: permanent
               ? CustomPacketType.ConnectionRefused
               : CustomPacketType.FailedConnectionAttempt,
@@ -702,6 +1090,14 @@ export class Client implements AsyncDisposable {
           continue;
         }
 
+        receivedSuccessConnAck = true;
+        if (ack.session_present && negotiated.cleanStart) {
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Protocol_Error,
+            "CONNACK session_present must be false when CONNECT clean_start is true",
+          );
+        }
+
         if (
           !this.#connectPacket.client_id &&
           ack.properties?.assigned_client_id
@@ -709,55 +1105,90 @@ export class Client implements AsyncDisposable {
           this.#connectPacket.client_id = ack.properties.assigned_client_id;
         }
         this.#writer.maximumPacketSize = ack.properties?.maximum_packet_size;
-        this.#outgoingAliasMapper.maximum =
-          ack.properties?.topic_alias_maximum ?? 0;
+        this.#outgoingAliases.reset(ack.properties?.topic_alias_maximum ?? 0);
         this.#incomingAliasToTopic.clear();
         this.#connectAck = ack;
-        this.#source.enqueue(ack);
+        this.#enqueue(ack);
 
         const keepalive =
-          ack.properties?.server_keep_alive ??
-          this.#connectPacket.keepalive ??
-          0;
+          ack.properties?.server_keep_alive ?? negotiated.keepalive;
         let awaitingPing = false;
         if (keepalive > 0) {
           const pingWriter = writer;
+          const pingTimeoutMs = Math.min(keepalive * 1000, 15_000);
+          const failPing = () => {
+            if (attemptSignal.aborted || this.#closing || !awaitingPing) return;
+            clearInterval(pingTimer);
+            clearTimeout(pingResponseTimer);
+            this.#enqueue({ type: CustomPacketType.PingFailed });
+            attempt.abort();
+          };
           pingTimer = setInterval(
             () => {
-              if (!pingWriter.canWrite) return;
+              if (
+                !pingWriter.canWrite ||
+                attemptSignal.aborted ||
+                this.#closing
+              ) {
+                return;
+              }
               if (awaitingPing) {
-                this.#source.enqueue({ type: CustomPacketType.PingFailed });
-                attempt.abort();
+                failPing();
                 return;
               }
               awaitingPing = true;
+              clearTimeout(pingResponseTimer);
+              pingResponseTimer = setTimeout(failPing, pingTimeoutMs);
               void Promise.resolve()
                 .then(() =>
                   pingWriter.canWrite
                     ? pingWriter.write(PingReqMessage)
                     : undefined,
                 )
-                .catch(() => {
-                  attempt.abort();
+                .catch((error: unknown) => {
+                  if (!attemptSignal.aborted && !this.#closing) {
+                    clearInterval(pingTimer);
+                    clearTimeout(pingResponseTimer);
+                    this.#enqueue({
+                      type: CustomPacketType.Error,
+                      msg: Error.isError(error)
+                        ? error
+                        : new Error("Failed to send PINGREQ", { cause: error }),
+                    });
+                    attempt.abort(error);
+                  }
                 });
             },
-            keepalive * 1000 - 100,
+            Math.max(100, keepalive * 1000 - 100),
           );
         }
-        while (!attemptSignal.aborted) {
+        while (this.#shouldContinueReading(attemptSignal)) {
+          await this.#source.waitForReady(attemptSignal);
+          if (!this.#shouldContinueReading(attemptSignal)) break;
           const result = await abortable(reader.read(), attemptSignal);
           if (result.done) break;
-          if (result.value.type === ControlPacketType.PingResp)
+          if (result.value.type === ControlPacketType.PingResp) {
             awaitingPing = false;
-          else if (!this.#dispatch(result.value)) break;
+            clearTimeout(pingResponseTimer);
+            pingResponseTimer = undefined;
+          } else {
+            const disconnect = this.#dispatch(result.value, negotiated);
+            if (disconnect !== undefined) {
+              if (this.#isPermanentDisconnectReason(disconnect.reason_code)) {
+                permanentDisconnect = disconnect;
+              }
+              break;
+            }
+          }
         }
       } catch (error: unknown) {
-        if (!attemptSignal.aborted) {
+        if (!attemptSignal.aborted && !this.#closing) {
           clearInterval(pingTimer);
+          clearTimeout(pingResponseTimer);
           let finalWrite: Promise<void> | undefined;
           if (
             error instanceof MqttProtocolError &&
-            this.#connectAck &&
+            receivedSuccessConnAck &&
             writer
           ) {
             try {
@@ -775,7 +1206,7 @@ export class Client implements AsyncDisposable {
           const msg = Error.isError(error)
             ? error
             : new Error("The MQTT connection failed", { cause: error });
-          this.#source.enqueue({
+          this.#enqueue({
             type: this.#connectAck
               ? CustomPacketType.Error
               : CustomPacketType.FailedConnectionAttempt,
@@ -787,39 +1218,67 @@ export class Client implements AsyncDisposable {
         }
       } finally {
         clearInterval(pingTimer);
+        clearTimeout(pingResponseTimer);
         const connected = this.#connectAck !== undefined;
         this.#connectAck = undefined;
+        this.#negotiatedConnect = undefined;
         this.#writable = undefined;
         this.#clearPendingReplies();
         void reader?.cancel().catch(() => undefined);
-        writer?.stop();
-        if (connected && !signal.aborted && !this.#closing)
-          this.#source.enqueue({ type: CustomPacketType.ConnectionClosed });
+        if (writer && writer !== this.#closingWriter) {
+          writer.stop();
+        }
+        if (connected && !signal.aborted && !this.#closing) {
+          if (permanentDisconnect) {
+            this.#enqueue({
+              type: CustomPacketType.ConnectionRefused,
+              msg:
+                permanentDisconnect.properties?.reason_string ??
+                `Disconnect ${DisconnectReasonCode[permanentDisconnect.reason_code ?? DisconnectReasonCode.Normal_disconnection]}`,
+            });
+          } else {
+            this.#enqueue({ type: CustomPacketType.ConnectionClosed });
+          }
+        }
       }
+      if (permanentDisconnect) return;
     } while (await this.#waitBeforeReconnect(signal));
   }
 
   async #readConnAck(
     reader: ReadableStreamDefaultReader<AllPacket>,
     signal: AbortSignal,
+    negotiated: NegotiatedConnectParams,
   ): Promise<ConnAckPacket> {
     while (true) {
       const result = await abortable(reader.read(), signal);
       if (result.done) throw new Error("No ConnAck");
       if (result.value.type === ControlPacketType.ConnAck) return result.value;
-      if (
-        result.value.type !== ControlPacketType.Auth ||
-        !this.#connectPacket.properties?.authentication_method
-      ) {
-        throw new Error(
+      if (result.value.type !== ControlPacketType.Auth) {
+        throw new MqttProtocolError(
+          DisconnectReasonCode.Protocol_Error,
           "Expected CONNACK or an enhanced authentication packet",
         );
       }
-      this.#source.enqueue(result.value);
+      if (
+        !negotiated.authenticationMethod ||
+        result.value.reason_code !== AuthReasonCode.Continue_authentication ||
+        result.value.properties?.authentication_method !==
+          negotiated.authenticationMethod
+      ) {
+        throw new MqttProtocolError(
+          DisconnectReasonCode.Protocol_Error,
+          "Invalid AUTH packet received before CONNACK",
+        );
+      }
+      this.#enqueue(result.value);
     }
   }
 
-  #dispatch(packet: AllPacket): boolean {
+  #dispatch(
+    packet: AllPacket,
+    negotiated: NegotiatedConnectParams,
+  ): DisconnectPacket | undefined {
     switch (packet.type) {
       case ControlPacketType.Publish: {
         if (
@@ -827,29 +1286,34 @@ export class Client implements AsyncDisposable {
           QoS.At_most_once_delivery
         ) {
           throw new MqttProtocolError(
-            DisconnectReasonCode.QoS_not_supported,
+            DisconnectReasonCode.Protocol_Error,
             "The MQTT client only supports QoS 0",
           );
         }
         const alias = packet.properties?.topic_alias;
         if (alias !== undefined) {
-          const max = this.#connectPacket.properties?.topic_alias_maximum ?? 0;
-          if (
-            alias > max ||
-            (packet.topic === "" && !this.#incomingAliasToTopic.has(alias))
-          ) {
+          const max = negotiated.topicAliasMaximum;
+          if (alias < 1 || alias > max) {
             throw new MqttProtocolError(
               DisconnectReasonCode.Topic_Alias_invalid,
               `Invalid topic alias ${alias}`,
             );
           }
-          if (packet.topic === "")
-            packet.topic =
-              this.#incomingAliasToTopic.get(alias) ?? packet.topic;
-          else this.#incomingAliasToTopic.set(alias, packet.topic);
+          if (packet.topic === "") {
+            const mapped = this.#incomingAliasToTopic.get(alias);
+            if (mapped === undefined) {
+              throw new MqttProtocolError(
+                DisconnectReasonCode.Protocol_Error,
+                `Unknown topic alias ${alias}`,
+              );
+            }
+            packet.topic = mapped;
+          } else {
+            this.#incomingAliasToTopic.set(alias, packet.topic);
+          }
         }
-        this.#source.enqueue(packet);
-        return true;
+        this.#enqueue(packet);
+        return undefined;
       }
       case ControlPacketType.SubAck:
         if (
@@ -867,21 +1331,53 @@ export class Client implements AsyncDisposable {
       // Fall through to resolve the pending request.
       case ControlPacketType.UnsubAck: {
         const pending = this.#pendingReplies.get(packet.packet_identifier);
-        if (pending?.expected === packet.type) pending.resolve(packet);
-        return true;
-      }
-      case ControlPacketType.Auth:
-        if (!this.#connectPacket.properties?.authentication_method) {
+        if (pending?.expected !== packet.type) {
           throw new MqttProtocolError(
             DisconnectReasonCode.Protocol_Error,
-            "Unexpected AUTH packet without an authentication method",
+            `Unexpected ${ControlPacketType[packet.type]} for packet identifier ${packet.packet_identifier}`,
           );
         }
-        this.#source.enqueue(packet);
-        return true;
+        if (packet.reason_codes.length !== pending.count) {
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Protocol_Error,
+            `Expected ${pending.count} reason code(s) in ${ControlPacketType[packet.type]}, got ${packet.reason_codes.length}`,
+          );
+        }
+        this.#pendingReplies.delete(packet.packet_identifier);
+        this.#freePacketIdentifiers.push(packet.packet_identifier);
+        pending.resolve(packet);
+        return undefined;
+      }
+      case ControlPacketType.Auth: {
+        const reason = packet.reason_code ?? AuthReasonCode.Success;
+        if (
+          !negotiated.authenticationMethod ||
+          (reason !== AuthReasonCode.Continue_authentication &&
+            reason !== AuthReasonCode.Success) ||
+          packet.properties?.authentication_method !==
+            negotiated.authenticationMethod
+        ) {
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Protocol_Error,
+            "Invalid server AUTH packet",
+          );
+        }
+        this.#enqueue(packet);
+        return undefined;
+      }
       case ControlPacketType.Disconnect:
-        this.#source.enqueue(packet);
-        return false;
+        if (
+          packet.properties?.session_expiry_interval !== undefined ||
+          packet.reason_code ===
+            DisconnectReasonCode.Disconnect_with_Will_Message
+        ) {
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Protocol_Error,
+            "Invalid server DISCONNECT packet",
+          );
+        }
+        this.#enqueue(packet);
+        return packet;
       default:
         throw new MqttProtocolError(
           DisconnectReasonCode.Protocol_Error,
@@ -916,6 +1412,14 @@ export class Client implements AsyncDisposable {
 
   #enqueuePublish(packet: ClientPublishPacket): Promise<void> {
     assertQoS0(packet.qos);
+    if (
+      (packet.properties as { subscription_identifier?: unknown } | undefined)
+        ?.subscription_identifier !== undefined
+    ) {
+      throw new Error(
+        "Client PUBLISH packets must not contain a subscription_identifier",
+      );
+    }
     const writer = this.#writable;
     if (!writer || !this.isConnected) throw new Error("not connected");
     if (
@@ -924,19 +1428,18 @@ export class Client implements AsyncDisposable {
     ) {
       throw new Error("The broker does not support retained messages");
     }
-    const preview =
-      packet.properties?.topic_alias === undefined
-        ? this.#outgoingAliasMapper.previewPublish(packet.topic)
-        : undefined;
     const alias = packet.properties?.topic_alias;
-    if (alias !== undefined && alias > this.#outgoingAliasMapper.maximum) {
+    if (alias !== undefined && alias > this.#outgoingAliases.maximum) {
       throw new Error(`Topic alias ${alias} exceeds the broker maximum`);
     }
-    // Explicit aliases and automatic aliases share the broker's namespace.
+    const preview =
+      alias === undefined
+        ? this.#outgoingAliases.previewPublish(packet.topic)
+        : undefined;
     const message = serializePublishPacket(packet, this.#writer, preview);
     const written = writer.write(message);
-    if (preview) this.#outgoingAliasMapper.commitPublish(packet.topic, preview);
-    else if (alias !== undefined) this.#outgoingAliasMapper.reset();
+    if (preview) this.#outgoingAliases.commitPublish(packet.topic, preview);
+    else if (alias !== undefined) this.#outgoingAliases.reserveExplicit(alias);
     return written;
   }
 
@@ -945,12 +1448,40 @@ export class Client implements AsyncDisposable {
    * https://docs.oasis-open.org/mqtt/mqtt/v5.0/mqtt-v5.0.html#_Toc3901256
    * @param packet the auth packet to send
    * @returns a promise that resolves when the message was sent
-   * @throws if the connection is not connected or the write fails
+   * @throws if the connection is not connected, the packet is invalid, or the write fails
    */
   async auth(packet: MakeSerializePacketType<AuthPacket>) {
     const writer = this.#writable;
     if (!writer || !writer.canWrite || this.#closing !== undefined) {
       throw new Error("not connected");
+    }
+    const negotiatedAuthMethod = this.#negotiatedConnect?.authenticationMethod;
+    if (!negotiatedAuthMethod) {
+      throw new Error(
+        "Cannot send AUTH without an authentication_method negotiated in CONNECT",
+      );
+    }
+    const reason = packet.reason_code ?? AuthReasonCode.Success;
+    if (
+      reason !== AuthReasonCode.Continue_authentication &&
+      reason !== AuthReasonCode.Re_authenticate
+    ) {
+      throw new Error(
+        `Invalid client AUTH reason code ${reason}: only Continue_authentication and Re_authenticate are permitted`,
+      );
+    }
+    if (
+      reason === AuthReasonCode.Re_authenticate &&
+      this.#connectAck === undefined
+    ) {
+      throw new Error(
+        "Cannot send AUTH with Re_authenticate before CONNACK is received",
+      );
+    }
+    if (packet.properties?.authentication_method !== negotiatedAuthMethod) {
+      throw new Error(
+        `AUTH authentication_method must match the CONNECT authentication_method '${negotiatedAuthMethod}'`,
+      );
     }
 
     const msg = serializeAuthPacket(packet, this.#writer);
@@ -966,15 +1497,38 @@ export class Client implements AsyncDisposable {
   async subscribe(packet: ClientSubscribePacket): Promise<SubAckPacket> {
     const writer = this.#writable;
     if (!writer || !this.isConnected) throw new Error("not connected");
-    for (const subscription of packet.subscriptions)
+    const ackProps = this.#connectAck?.properties;
+    if (
+      ackProps?.subscription_identifiers_available === false &&
+      packet.properties?.subscription_identifier !== undefined
+    ) {
+      throw new Error("The broker does not support subscription identifiers");
+    }
+    for (const subscription of packet.subscriptions) {
       assertQoS0(subscription.qos);
-    const reply = await this.#request(ControlPacketType.SubAck, (id) =>
-      writer.write(
-        serializeSubscribePacket(
-          { ...packet, packet_identifier: id },
-          this.#writer,
+      if (
+        ackProps?.shared_subscription_available === false &&
+        subscription.topic.startsWith("$share/")
+      ) {
+        throw new Error("The broker does not support shared subscriptions");
+      }
+      if (
+        ackProps?.wildcard_subscription_available === false &&
+        (subscription.topic.includes("+") || subscription.topic.includes("#"))
+      ) {
+        throw new Error("The broker does not support wildcard subscriptions");
+      }
+    }
+    const reply = await this.#request(
+      ControlPacketType.SubAck,
+      packet.subscriptions.length,
+      (id) =>
+        writer.write(
+          serializeSubscribePacket(
+            { ...packet, packet_identifier: id },
+            this.#writer,
+          ),
         ),
-      ),
     );
     if (reply.type !== ControlPacketType.SubAck)
       throw new Error("Unexpected subscription acknowledgement");
@@ -1003,13 +1557,16 @@ export class Client implements AsyncDisposable {
   ): Promise<UnsubAckPacket> {
     const writer = this.#writable;
     if (!writer || !this.isConnected) throw new Error("not connected");
-    const reply = await this.#request(ControlPacketType.UnsubAck, (id) =>
-      writer.write(
-        serializeUnsubscribePacket(
-          { ...packet, packet_identifier: id },
-          this.#writer,
+    const reply = await this.#request(
+      ControlPacketType.UnsubAck,
+      packet.topic_filters.length,
+      (id) =>
+        writer.write(
+          serializeUnsubscribePacket(
+            { ...packet, packet_identifier: id },
+            this.#writer,
+          ),
         ),
-      ),
     );
     if (reply.type !== ControlPacketType.UnsubAck)
       throw new Error("Unexpected unsubscription acknowledgement");
