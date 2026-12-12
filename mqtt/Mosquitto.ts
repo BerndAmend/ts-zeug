@@ -61,7 +61,7 @@ export function findMosquitto(): string | undefined {
  * @example
  * ```ts
  * await using mosquitto = new Mosquitto();
- * await mosquitto.start();
+ * mosquitto.start();
  * ```
  */
 export class Mosquitto {
@@ -88,13 +88,16 @@ export class Mosquitto {
     this.#configFilename = join(this.#tempDir, "mosquitto.conf");
   }
 
-  /** Stops the broker if it is running. */
+  /** Stops the broker if it is running and removes its temporary directory. */
   async [Symbol.asyncDispose]() {
     await this.stop();
-    this.#cleanupTempDir();
   }
 
   #writeMosquittoConfig() {
+    if (!existsSync(this.#tempDir)) {
+      this.#tempDir = mkdtempSync(join(tmpdir(), "ts-zeug-mosquitto-"));
+      this.#configFilename = join(this.#tempDir, "mosquitto.conf");
+    }
     const config = `persistent_client_expiration 1d
 set_tcp_nodelay true
 max_packet_size 16777216
@@ -116,19 +119,22 @@ protocol websockets
       findMosquitto() ?? "mosquitto",
       ["-c", this.#configFilename],
       {
-        stdio: ["pipe", "pipe", "inherit"],
+        stdio: ["pipe", "ignore", "inherit"],
       },
     );
     this.#child = child;
-    this.#exitPromise = new Promise<void>((resolve) => {
-      child.once("exit", () => {
-        resolve();
-      });
+    const { promise, resolve } = Promise.withResolvers<undefined>();
+    this.#exitPromise = promise;
+    child.once("exit", () => {
+      if (this.#child === child) this.#child = undefined;
+      resolve(undefined);
     });
     // Without a listener Node treats a missing or non-executable binary as an
     // unhandled "error" event and terminates the whole process.
     child.once("error", (error) => {
       this.#startError = error;
+      if (this.#child === child) this.#child = undefined;
+      resolve(undefined);
     });
   }
 
@@ -142,44 +148,46 @@ protocol websockets
     this.#startProcess();
   }
 
-  /** Terminates the broker process and waits for it to exit. */
+  /** Terminates the broker process, waits for it to exit, and cleans up temporary files. */
   async stop() {
     const child = this.#child;
-    if (child) {
-      try {
-        child.stdin?.end();
-      } catch {
-        // The process may already have exited.
+    const exitPromise = this.#exitPromise;
+    try {
+      if (child) {
+        try {
+          child.stdin?.end();
+        } catch {
+          // The process may already have exited.
+        }
+        try {
+          child.kill();
+        } catch {
+          // The process may already have exited.
+        }
+        if (exitPromise) {
+          let killTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            killTimer = setTimeout(() => {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+            }, 2_000);
+            await exitPromise;
+          } finally {
+            clearTimeout(killTimer);
+          }
+        }
       }
-      try {
-        child.stdout?.destroy();
-      } catch {
-        // The process may already have exited.
-      }
-      try {
-        child.kill();
-      } catch {
-        // The process may already have exited.
-      }
-      await Promise.race([
-        this.#exitPromise ?? Promise.resolve(),
-        new Promise<void>((resolve) => {
-          setTimeout(() => {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-            resolve();
-          }, 2_000);
-        }),
-      ]);
+    } finally {
       this.#child = undefined;
       this.#exitPromise = undefined;
-      const startError = this.#startError;
-      this.#startError = undefined;
-      if (startError !== undefined) throw startError;
+      this.#cleanupTempDir();
     }
+    const startError = this.#startError;
+    this.#startError = undefined;
+    if (startError !== undefined) throw startError;
   }
 
   /** Removes the generated temporary configuration directory. */
