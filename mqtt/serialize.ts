@@ -9,6 +9,7 @@ import { DataReader, DataWriter } from "../helper/mod.ts";
 import {
   type AllPacket,
   asTopic,
+  asTopicFilter,
   assertValidMqttString,
   type AuthPacket,
   AuthReasonCode,
@@ -33,12 +34,21 @@ import {
   QoS,
   RetainHandling,
   type SubAckPacket,
+  SubAckReasonCode,
   type SubscribePacket,
   type Topic,
   type UnsubAckPacket,
+  UnsubAckReasonCode,
   type UnsubscribePacket,
   type UserProperty,
 } from "./packets.ts";
+
+/** Maximum MQTT 5.0 Variable Byte Integer / Remaining Length (4 bytes). */
+const MAX_REMAINING_LENGTH = 268_435_455;
+/** Maximum total MQTT 5.0 Control Packet size: 1 + 4 + 268,435,455 bytes. */
+const MAX_MQTT_PACKET_SIZE = maxFixedHeaderSize + MAX_REMAINING_LENGTH;
+/** Maximum MQTT 5.0 Four Byte Integer value. */
+const MAX_UINT32 = 0xffff_ffff;
 
 /**
  * Thrown when a serialized MQTT packet exceeds the configured
@@ -69,6 +79,22 @@ function checkInteger(
     throw new Error(
       `Invalid ${name}: ${value}, must be an integer between ${min} and ${max}`,
     );
+  }
+}
+
+function checkReasonCode<T extends number>(
+  packet: string,
+  value: number,
+  values: Record<string, T | string>,
+): void {
+  if (
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > 0xff ||
+    !Object.hasOwn(values, value) ||
+    typeof values[value] !== "string"
+  ) {
+    throw new Error(`Invalid ${packet} reason code: ${value}`);
   }
 }
 
@@ -117,7 +143,7 @@ export class Writer extends DataWriter {
    * @param num - Integer value (0 to 268,435,455)
    */
   addVariableByteInteger(num: number) {
-    checkInteger("variable byte integer", num, 0, 268_435_455);
+    checkInteger("variable byte integer", num, 0, MAX_REMAINING_LENGTH);
     while (num >= 128) {
       this.addUint8((num & 0x7f) | 0x80);
       num >>>= 7;
@@ -247,7 +273,7 @@ export class Writer extends DataWriter {
     try {
       f(this, prop);
       const length = this.pos - propertyStart;
-      checkInteger("property length", length, 0, 268_435_455);
+      checkInteger("property length", length, 0, MAX_REMAINING_LENGTH);
       const extraBytes = this.lengthVariableByteInteger(length) - 1;
       if (extraBytes > 0) {
         this.ensureBufferSize(extraBytes);
@@ -283,11 +309,16 @@ export class Writer extends DataWriter {
    * @throws If flags exceed 4 bits or message exceeds maximum packet size
    */
   finalizeMessage(type: ControlPacketType, flags: number): Uint8Array {
-    if (flags > 0xf) {
-      throw new Error("flags only allows setting up to 4 bits");
-    }
+    checkInteger("flags", flags, 0, 0xf);
     const endPos = this.pos;
     const size = endPos - maxFixedHeaderSize;
+
+    if (size > MAX_REMAINING_LENGTH) {
+      throw new PacketSizeExceededError(
+        size + maxFixedHeaderSize,
+        this.#maximumPacketSize,
+      );
+    }
 
     // maximum_packet_size is the total number of bytes in the Control Packet,
     // including the fixed header (1 byte type/flags + remaining length bytes).
@@ -302,7 +333,7 @@ export class Writer extends DataWriter {
     this.addUint8((type << 4) | flags);
     this.addVariableByteInteger(size);
     this.pos = maxFixedHeaderSize;
-    return this.getCopy(start, endPos);
+    return this.bytes.slice(start, endPos);
   }
 
   /**
@@ -317,12 +348,16 @@ export class Writer extends DataWriter {
     flags: number,
     payload: Uint8Array,
   ): Uint8Array {
-    if (flags > 0xf) {
-      throw new Error("flags only allows setting up to 4 bits");
-    }
+    checkInteger("flags", flags, 0, 0xf);
     const prefixEnd = this.pos;
     const prefixLength = prefixEnd - maxFixedHeaderSize;
     const size = prefixLength + payload.byteLength;
+    if (size > MAX_REMAINING_LENGTH) {
+      throw new PacketSizeExceededError(
+        size + maxFixedHeaderSize,
+        this.#maximumPacketSize,
+      );
+    }
     const lengthSize = this.lengthVariableByteInteger(size);
     const totalSize = 1 + lengthSize + size;
     if (totalSize > this.#maximumPacketSize) {
@@ -340,6 +375,7 @@ export class Writer extends DataWriter {
     result[offset++] = remaining;
     result.set(this.bytes.subarray(maxFixedHeaderSize, prefixEnd), offset);
     result.set(payload, offset + prefixLength);
+    this.pos = maxFixedHeaderSize;
     return result;
   }
 
@@ -350,26 +386,26 @@ export class Writer extends DataWriter {
 
   /**
    * Sets the maximum allowed packet size.
-   * @param value - Maximum size in bytes (0 to 268,435,455), defaults to max
+   * @param value - Maximum size in bytes (0 or undefined = protocol max, 1..4,294,967,295 clamped to 268,435,460)
    * @throws If value is out of range
    */
   set maximumPacketSize(value: number | undefined) {
     if (value === 0 || value === undefined) {
-      this.#maximumPacketSize = 268_435_455;
+      this.#maximumPacketSize = MAX_MQTT_PACKET_SIZE;
       return;
     }
-    if (!Number.isInteger(value) || value < 0 || value > 268_435_455) {
+    if (!Number.isInteger(value) || value < 0 || value > MAX_UINT32) {
       throw new Error(
-        `Invalid maximum packet size: ${value}, must be between 0 and 268_435_455`,
+        `Invalid maximum packet size: ${value}, must be between 0 and ${MAX_UINT32}`,
       );
     }
-    this.#maximumPacketSize = value;
+    this.#maximumPacketSize = Math.min(value, MAX_MQTT_PACKET_SIZE);
   }
 
   #textEncoder = new TextEncoder();
   /** Reusable buffer for short strings (topics, property values, …). */
   #scratch = new Uint8Array(0);
-  #maximumPacketSize = 268_435_455; //
+  #maximumPacketSize = MAX_MQTT_PACKET_SIZE;
 }
 
 /**
@@ -403,20 +439,14 @@ export function serializeConnectPacket(
   w.addUTF8String(packet.protocol_name ?? "MQTT");
   w.addUint8(packet.protocol_version ?? 5);
 
-  // 3.1.2.9 If the User Name Flag is set to 0, the Password Flag MUST be set to 0.
-  if (packet.password !== undefined && packet.username === undefined) {
-    throw new Error("password can only be set if the username is set");
-  }
-
-  if (packet.will?.qos === QoS.Reserved) {
-    throw new Error("Will QoS 3 (Reserved) is not a valid QoS");
-  }
+  const willQos = packet.will?.qos ?? QoS.At_most_once_delivery;
+  checkInteger("Will QoS", willQos, 0, 2);
 
   const connectFlags =
     (packet.username !== undefined ? 0b1000_0000 : 0) |
     (packet.password !== undefined ? 0b0100_0000 : 0) |
     (packet.will?.retain ? 0b0010_0000 : 0) |
-    ((packet.will?.qos ?? QoS.At_most_once_delivery) << 3) |
+    (willQos << 3) |
     (packet.will !== undefined ? 0b0000_0100 : 0) |
     (packet.clean_start === undefined || packet.clean_start ? 0b0000_0010 : 0);
   w.addUint8(connectFlags);
@@ -443,12 +473,7 @@ export function serializeConnectPacket(
     }
 
     if (p?.maximum_packet_size !== undefined) {
-      checkInteger(
-        "maximum_packet_size",
-        p.maximum_packet_size,
-        1,
-        268_435_455,
-      );
+      checkInteger("maximum_packet_size", p.maximum_packet_size, 1, MAX_UINT32);
       tw.addUint8(Property.Maximum_Packet_Size);
       tw.addUint32(p.maximum_packet_size);
     }
@@ -498,6 +523,7 @@ export function serializeConnectPacket(
     w.addProperties(packet.will.properties, (tw: Writer, p) => {
       const willPfi = p?.payload_format_indicator;
       if (willPfi !== undefined) {
+        checkInteger("payload_format_indicator", willPfi, 0, 1);
         tw.addUint8(Property.Payload_Format_Indicator);
         tw.addUint8(willPfi);
       } else if (typeof packet.will?.payload === "string") {
@@ -522,7 +548,7 @@ export function serializeConnectPacket(
 
       if (p?.response_topic !== undefined) {
         tw.addUint8(Property.Response_Topic);
-        tw.addUTF8String(p.response_topic);
+        tw.addUTF8String(asTopic(p.response_topic));
       }
 
       if (p?.correlation_data !== undefined) {
@@ -544,18 +570,12 @@ export function serializeConnectPacket(
       tw.addUserProperties(p?.user_properties);
     });
 
-    w.addUTF8String(packet.will.topic);
+    w.addUTF8String(asTopic(packet.will.topic));
     if (packet.will.payload === undefined) {
       w.addUint16(0);
     } else if (typeof packet.will.payload === "string") {
-      if (
-        packet.will.properties?.payload_format_indicator ===
-        PayloadFormatIndicator.Binary
-      ) {
-        w.addBinaryData(w.encodeString(packet.will.payload));
-      } else {
-        w.addUTF8String(packet.will.payload);
-      }
+      // 3.1.3.4 Will Payload is Binary Data; RFC 3629 UTF-8 payloads allow U+0000.
+      w.addBinaryData(w.encodeString(packet.will.payload));
     } else {
       w.addBinaryData(packet.will.payload);
     }
@@ -588,7 +608,7 @@ export function serializeConnAckPacket(
 ): Uint8Array {
   w.beginMessage();
   if (
-    packet.properties?.server_reference &&
+    packet.properties?.server_reference !== undefined &&
     packet.connect_reason_code !== ConnectReasonCode.Server_moved &&
     packet.connect_reason_code !== ConnectReasonCode.Use_another_server
   ) {
@@ -598,6 +618,7 @@ export function serializeConnAckPacket(
   }
   // 3.2.2.1 Connect Acknowledge Flags https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901077
   const connectReason = packet.connect_reason_code ?? ConnectReasonCode.Success;
+  checkReasonCode("CONNACK", connectReason, ConnectReasonCode);
   // [MQTT-3.2.2-2] Session Present must be 0 for a non-success reason code.
   const sessionPresent =
     connectReason === ConnectReasonCode.Success &&
@@ -635,17 +656,12 @@ export function serializeConnAckPacket(
     }
 
     if (p?.maximum_packet_size !== undefined) {
-      checkInteger(
-        "maximum_packet_size",
-        p.maximum_packet_size,
-        1,
-        268_435_455,
-      );
+      checkInteger("maximum_packet_size", p.maximum_packet_size, 1, MAX_UINT32);
       tw.addUint8(Property.Maximum_Packet_Size);
       tw.addUint32(p.maximum_packet_size);
     }
 
-    if (p?.assigned_client_id) {
+    if (p?.assigned_client_id !== undefined) {
       tw.addUint8(Property.Assigned_Client_Identifier);
       tw.addUTF8String(p.assigned_client_id);
     }
@@ -681,12 +697,12 @@ export function serializeConnAckPacket(
       tw.addUint16(p.server_keep_alive);
     }
 
-    if (p?.response_information) {
+    if (p?.response_information !== undefined) {
       tw.addUint8(Property.Response_Information);
       tw.addUTF8String(p.response_information);
     }
 
-    if (p?.server_reference) {
+    if (p?.server_reference !== undefined) {
       tw.addUint8(Property.Server_Reference);
       tw.addUTF8String(p.server_reference);
     }
@@ -724,9 +740,7 @@ export function serializePublishPacket(
 ): Uint8Array {
   w.beginMessage();
   const qos = packet.qos ?? QoS.At_most_once_delivery;
-  if (qos === QoS.Reserved) {
-    throw new Error("QoS 3 (Reserved) is not a valid QoS");
-  }
+  checkInteger("QoS", qos, 0, 2);
 
   const effectiveTopic = overrides?.topic ?? packet.topic;
   const effectiveAlias =
@@ -767,6 +781,7 @@ export function serializePublishPacket(
     w.addProperties(packet.properties, (tw: Writer, p) => {
       const pfi = p?.payload_format_indicator;
       if (pfi !== undefined) {
+        checkInteger("payload_format_indicator", pfi, 0, 1);
         tw.addUint8(Property.Payload_Format_Indicator);
         tw.addUint8(pfi);
       } else if (typeof packet.payload === "string") {
@@ -791,7 +806,7 @@ export function serializePublishPacket(
 
       if (p?.response_topic !== undefined) {
         tw.addUint8(Property.Response_Topic);
-        tw.addUTF8String(p.response_topic);
+        tw.addUTF8String(asTopic(p.response_topic));
       }
 
       if (p?.correlation_data !== undefined) {
@@ -875,11 +890,13 @@ export function serializePubAckPacket(
   w.beginMessage();
   checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
   w.addUint16(packet.packet_identifier);
+  const reasonCode = packet.reason_code ?? PubAckReasonCode.Success;
+  checkReasonCode("PUBACK", reasonCode, PubAckReasonCode);
   if (
-    packet.reason_code !== PubAckReasonCode.Success ||
+    reasonCode !== PubAckReasonCode.Success ||
     packet.properties !== undefined
   ) {
-    w.addUint8(packet.reason_code ?? PubAckReasonCode.Success);
+    w.addUint8(reasonCode);
     w.addProperties(packet.properties, (tw, p) => {
       tw.addReasonString(p?.reason_string);
       tw.addUserProperties(p?.user_properties);
@@ -899,11 +916,13 @@ export function serializePubRecPacket(
   w.beginMessage();
   checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
   w.addUint16(packet.packet_identifier);
+  const reasonCode = packet.reason_code ?? PubRecReasonCode.Success;
+  checkReasonCode("PUBREC", reasonCode, PubRecReasonCode);
   if (
-    packet.reason_code !== PubRecReasonCode.Success ||
+    reasonCode !== PubRecReasonCode.Success ||
     packet.properties !== undefined
   ) {
-    w.addUint8(packet.reason_code ?? PubRecReasonCode.Success);
+    w.addUint8(reasonCode);
     w.addProperties(packet.properties, (tw, p) => {
       tw.addReasonString(p?.reason_string);
       tw.addUserProperties(p?.user_properties);
@@ -923,11 +942,13 @@ export function serializePubRelPacket(
   w.beginMessage();
   checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
   w.addUint16(packet.packet_identifier);
+  const reasonCode = packet.reason_code ?? PubRelReasonCode.Success;
+  checkReasonCode("PUBREL", reasonCode, PubRelReasonCode);
   if (
-    packet.reason_code !== PubRelReasonCode.Success ||
+    reasonCode !== PubRelReasonCode.Success ||
     packet.properties !== undefined
   ) {
-    w.addUint8(packet.reason_code ?? PubRelReasonCode.Success);
+    w.addUint8(reasonCode);
     w.addProperties(packet.properties, (tw, p) => {
       tw.addReasonString(p?.reason_string);
       tw.addUserProperties(p?.user_properties);
@@ -947,11 +968,13 @@ export function serializePubCompPacket(
   w.beginMessage();
   checkInteger("packet_identifier", packet.packet_identifier, 1, 65535);
   w.addUint16(packet.packet_identifier);
+  const reasonCode = packet.reason_code ?? PubCompReasonCode.Success;
+  checkReasonCode("PUBCOMP", reasonCode, PubCompReasonCode);
   if (
-    packet.reason_code !== PubCompReasonCode.Success ||
+    reasonCode !== PubCompReasonCode.Success ||
     packet.properties !== undefined
   ) {
-    w.addUint8(packet.reason_code ?? PubCompReasonCode.Success);
+    w.addUint8(reasonCode);
     w.addProperties(packet.properties, (tw, p) => {
       tw.addReasonString(p?.reason_string);
       tw.addUserProperties(p?.user_properties);
@@ -995,15 +1018,14 @@ export function serializeSubscribePacket(
   });
 
   for (const s of packet.subscriptions) {
-    w.addUTF8String(s.topic);
+    const topicFilter = asTopicFilter(s.topic);
+    w.addUTF8String(topicFilter);
     // [MQTT-3.8.3-4] No Local is a Protocol Error on shared subscriptions.
-    if (s.no_local && s.topic.startsWith("$share/")) {
+    if (s.no_local && topicFilter.startsWith("$share/")) {
       throw new Error("no_local must not be set for a shared subscription");
     }
     const subQos = s.qos ?? QoS.At_most_once_delivery;
-    if (subQos === QoS.Reserved) {
-      throw new Error("QoS 3 (Reserved) is not a valid QoS");
-    }
+    checkInteger("QoS", subQos, 0, 2);
     const retainHandling =
       s.retain_handling ??
       RetainHandling.Send_retained_messages_at_the_time_of_the_subscribe;
@@ -1040,6 +1062,7 @@ export function serializeSubAckPacket(
   });
 
   for (const reasonCode of packet.reason_codes) {
+    checkReasonCode("SUBACK", reasonCode, SubAckReasonCode);
     w.addUint8(reasonCode);
   }
 
@@ -1067,7 +1090,7 @@ export function serializeUnsubscribePacket(
   }
 
   for (const f of packet.topic_filters) {
-    w.addUTF8String(f);
+    w.addUTF8String(asTopicFilter(f));
   }
 
   return w.finalizeMessage(ControlPacketType.Unsubscribe, 0b0010);
@@ -1094,6 +1117,7 @@ export function serializeUnsubAckPacket(
   });
 
   for (const reasonCode of packet.reason_codes) {
+    checkReasonCode("UNSUBACK", reasonCode, UnsubAckReasonCode);
     w.addUint8(reasonCode);
   }
 
@@ -1135,6 +1159,7 @@ export function serializeDisconnectPacket(
   w.beginMessage();
   const reason_code =
     packet.reason_code ?? DisconnectReasonCode.Normal_disconnection;
+  checkReasonCode("DISCONNECT", reason_code, DisconnectReasonCode);
   if (
     reason_code === DisconnectReasonCode.Normal_disconnection &&
     packet.properties === undefined
@@ -1167,7 +1192,7 @@ export function serializeDisconnectPacket(
     tw.addReasonString(p?.reason_string);
     tw.addUserProperties(p?.user_properties);
 
-    if (p?.server_reference) {
+    if (p?.server_reference !== undefined) {
       tw.addUint8(Property.Server_Reference);
       tw.addUTF8String(p.server_reference);
     }
@@ -1185,6 +1210,7 @@ export function serializeAuthPacket(
 ): Uint8Array {
   w.beginMessage();
   const reason_code = packet.reason_code ?? AuthReasonCode.Success;
+  checkReasonCode("AUTH", reason_code, AuthReasonCode);
   if (
     reason_code === AuthReasonCode.Success &&
     packet.properties === undefined
@@ -1246,9 +1272,21 @@ export function serialize(packet: AllPacket, w: Writer): Uint8Array {
     case ControlPacketType.UnsubAck:
       return serializeUnsubAckPacket(packet, w);
     case ControlPacketType.PingReq:
-      return PingReqMessage;
+      if (w.maximumPacketSize < PingReqMessage.byteLength) {
+        throw new PacketSizeExceededError(
+          PingReqMessage.byteLength,
+          w.maximumPacketSize,
+        );
+      }
+      return PingReqMessage.slice();
     case ControlPacketType.PingResp:
-      return PingRespMessage;
+      if (w.maximumPacketSize < PingRespMessage.byteLength) {
+        throw new PacketSizeExceededError(
+          PingRespMessage.byteLength,
+          w.maximumPacketSize,
+        );
+      }
+      return PingRespMessage.slice();
     case ControlPacketType.Disconnect:
       return serializeDisconnectPacket(packet, w);
     case ControlPacketType.Auth:

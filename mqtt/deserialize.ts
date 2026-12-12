@@ -22,6 +22,7 @@ import {
   type DisconnectPacket,
   DisconnectReasonCode,
   type FixedHeader,
+  MqttProtocolError,
   type PacketIdentifier,
   Property,
   type PubAckPacket,
@@ -142,15 +143,16 @@ export function readFixedHeader(reader: DataReader): FixedHeader | undefined {
   if (!reader.hasMoreData) return undefined;
   const start = reader.pos;
   const d = reader.getUint8();
+  const type = enumValue(ControlPacketType, d >> 4);
+  if (type === undefined || type === ControlPacketType.Reserved) {
+    reader.pos = start;
+    throw new Error(`Unknown control packet type: ${d >> 4}`);
+  }
   const len = readVariableByteInteger(reader, true);
   if (len === undefined) {
     // Restore the reader so callers can retry once more data is available.
     reader.pos = start;
     return undefined;
-  }
-  const type = enumValue(ControlPacketType, d >> 4);
-  if (type === undefined) {
-    throw new Error(`Unknown control packet type: ${d >> 4}`);
   }
   return {
     type,
@@ -220,7 +222,10 @@ function readStrictUTF8String(reader: DataReader, byteLength: number): string {
 function readPacketIdentifier(reader: DataReader): PacketIdentifier {
   const identifier = reader.getUint16();
   if (identifier === 0) {
-    throw new Error("Invalid Packet Identifier: must not be 0");
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
+      "Invalid Packet Identifier: must not be 0",
+    );
   }
   return identifier as PacketIdentifier;
 }
@@ -378,14 +383,16 @@ function readProperties(
       const bit = 1 << (idValue & 0x1f);
       if (idValue < 0x20) {
         if (seenLow & bit) {
-          throw new Error(
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Protocol_Error,
             `Duplicate property identifier: 0x${idValue.toString(16)}`,
           );
         }
         seenLow |= bit;
       } else {
         if (seenHigh & bit) {
-          throw new Error(
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Protocol_Error,
             `Duplicate property identifier: 0x${idValue.toString(16)}`,
           );
         }
@@ -419,7 +426,10 @@ function readProperties(
       case Property.Subscription_Identifier: {
         const subscriptionIdentifier = readVariableByteInteger(r);
         if (subscriptionIdentifier === 0) {
-          throw new Error("Subscription Identifier must not be 0");
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Protocol_Error,
+            "Subscription Identifier must not be 0",
+          );
         }
         ret.subscription_identifier ??= [];
         ret.subscription_identifier.push(subscriptionIdentifier);
@@ -471,7 +481,10 @@ function readProperties(
       case Property.Receive_Maximum: {
         const value = r.getUint16();
         if (value === 0) {
-          throw new Error("Receive Maximum must not be 0");
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Protocol_Error,
+            "Receive Maximum must not be 0",
+          );
         }
         ret.receive_maximum = value;
         break;
@@ -482,13 +495,22 @@ function readProperties(
       case Property.Topic_Alias: {
         const value = r.getUint16();
         if (value === 0) {
-          throw new Error("Topic Alias must not be 0");
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Topic_Alias_invalid,
+            "Topic Alias must not be 0",
+          );
         }
         ret.topic_alias = value;
         break;
       }
       case Property.Maximum_QoS: {
         const value = r.getUint8();
+        if (value === 2) {
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Protocol_Error,
+            `Invalid Maximum QoS: ${value}`,
+          );
+        }
         const maximumQos = enumValue(QoS, value);
         if (value > 1 || maximumQos === undefined) {
           throw new Error(`Invalid Maximum QoS: ${value}`);
@@ -514,7 +536,10 @@ function readProperties(
       case Property.Maximum_Packet_Size: {
         const value = r.getUint32();
         if (value === 0) {
-          throw new Error("Maximum Packet Size must not be 0");
+          throw new MqttProtocolError(
+            DisconnectReasonCode.Protocol_Error,
+            "Maximum Packet Size must not be 0",
+          );
         }
         ret.maximum_packet_size = value;
         break;
@@ -575,7 +600,7 @@ function deserializeConnectPacket(
     type: ControlPacketType.Connect,
   };
 
-  // 3.2.2.1 Connect Acknowledge Flags https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901077
+  // 3.1.2.1 Protocol Name
   const protocol_name = readUTF8String(r);
   if (protocol_name !== "MQTT") {
     throw new Error(`received the invalid protocol_name '${protocol_name}'`);
@@ -619,12 +644,6 @@ function deserializeConnectPacket(
   if (willFlag && willQoS === QoS.Reserved) {
     throw new Error("Invalid Connect flags: Will QoS must not be 3");
   }
-  // [MQTT-3.1.2-22] If the User Name Flag is 0 the Password Flag MUST be 0.
-  if (passwordFlag && !usernameFlag) {
-    throw new Error(
-      "Invalid Connect flags: Password Flag set without User Name Flag",
-    );
-  }
 
   ret.keepalive = r.getUint16() as Seconds;
 
@@ -636,7 +655,8 @@ function deserializeConnectPacket(
     props?.authentication_data !== undefined &&
     props.authentication_method === undefined
   ) {
-    throw new Error(
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
       "CONNECT Authentication Data requires an Authentication Method",
     );
   }
@@ -649,11 +669,12 @@ function deserializeConnectPacket(
 
     const topic = readUTF8String(r);
 
-    // 3.1.3.4 The Will Payload is Binary Data; only decode as UTF-8 when the
-    // Will Properties explicitly mark it as UTF-8.
+    // 3.1.3.4 The Will Payload is Binary Data; when Payload Format Indicator is
+    // UTF-8, decode as strict RFC 3629 UTF-8 (which permits U+0000).
     let payload: string | Uint8Array | DataReader;
     if (willProps?.payload_format_indicator === PayloadFormatIndicator.UTF8) {
-      payload = readUTF8String(r);
+      const len = r.getUint16();
+      payload = readStrictUTF8String(r, len);
     } else {
       payload = readBinaryData(r);
     }
@@ -677,13 +698,6 @@ function deserializeConnectPacket(
   if (passwordFlag) {
     ret.password = readPassword(r, options);
   }
-
-  // Should we check if only the expected properties existed?
-  // session_expiry_interval, receive_maximum, maximum_QoS, retain_available,
-  // maximum_packet_size, assigned_client_id, topic_alias_maximum, reason_string,
-  // user_properties, wildcard_subscription_available, subscription_identifiers_available,
-  // shared_subscription_available, server_keep_alive, response_information,
-  // server_reference, authentication_method, authentication_data
 
   return ret;
 }
@@ -716,9 +730,10 @@ function deserializeConnAckPacket(
   if (connectReason === undefined) {
     throw new Error(`Invalid Connect Reason Code: ${connectReasonValue}`);
   }
-  // [MQTT-3.2.2-2] Session Present must be 0 for a non-success reason code.
+  // [MQTT-3.2.2-4] Session Present must be 0 for a non-success reason code.
   if (acknowledgeFlags === 1 && connectReason !== ConnectReasonCode.Success) {
-    throw new Error(
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
       "CONNACK Session Present requires a successful reason code",
     );
   }
@@ -733,17 +748,11 @@ function deserializeConnAckPacket(
     props?.authentication_data !== undefined &&
     props.authentication_method === undefined
   ) {
-    throw new Error(
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
       "CONNACK Authentication Data requires an Authentication Method",
     );
   }
-
-  // Should we check if only the expected properties existed?
-  // session_expiry_interval, receive_maximum, maximum_QoS, retain_available,
-  // maximum_packet_size, assigned_client_id, topic_alias_maximum, reason_string,
-  // user_properties, wildcard_subscription_available, subscription_identifiers_available,
-  // shared_subscription_available, server_keep_alive, response_information,
-  // server_reference, authentication_method, authentication_data
 
   return ret;
 }
@@ -778,20 +787,36 @@ function deserializePublishPacket(
   const dup = (fixedHeader.flags & 0b1000) !== 0;
   // [MQTT-3.3.1-2] The DUP flag must be 0 for all QoS 0 messages.
   if (qos === QoS.At_most_once_delivery && dup) {
-    throw new Error("Invalid PUBLISH: DUP must be 0 when QoS is 0");
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
+      "Invalid PUBLISH: DUP must be 0 when QoS is 0",
+    );
   }
 
-  // 3.3.2.3.4 A Topic Alias of 0 is a Protocol Error.
+  // [MQTT-3.3.2-8] A Topic Alias of 0 is not permitted.
   if (props?.topic_alias === 0) {
-    throw new Error("Invalid Topic Alias: must not be 0");
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Topic_Alias_invalid,
+      "Invalid Topic Alias: must not be 0",
+    );
+  }
+
+  // [MQTT-3.3.2-2] Topic Name must be non-empty unless a Topic Alias is set.
+  let topic: Topic;
+  if (topicRaw !== "") {
+    topic = asTopic(topicRaw);
+  } else if (props?.topic_alias !== undefined) {
+    topic = resolveTopicAlias?.(props.topic_alias) ?? ("" as Topic);
+  } else {
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
+      "Invalid PUBLISH: topic cannot be empty unless topic_alias is set",
+    );
   }
 
   const ret: PublishPacket = {
     type: ControlPacketType.Publish,
-    topic:
-      topicRaw !== "" || props?.topic_alias === undefined
-        ? asTopic(topicRaw)
-        : (resolveTopicAlias?.(props.topic_alias) ?? ("" as Topic)),
+    topic,
   };
 
   if (fixedHeader.flags & 0b1000) {
@@ -991,7 +1016,8 @@ function deserializeSubscribePacket(
   if (props?.subscription_identifier !== undefined) {
     // [MQTT-3.8.2-1] SUBSCRIBE may contain at most one Subscription Identifier.
     if (props.subscription_identifier.length > 1) {
-      throw new Error(
+      throw new MqttProtocolError(
+        DisconnectReasonCode.Protocol_Error,
         "SUBSCRIBE must not contain multiple Subscription Identifiers",
       );
     }
@@ -1040,7 +1066,8 @@ function deserializeSubscribePacket(
     if (flags & 0b100) {
       // [MQTT-3.8.3-4] No Local must be 0 for shared subscriptions.
       if (topicFilter.startsWith("$share/")) {
-        throw new Error(
+        throw new MqttProtocolError(
+          DisconnectReasonCode.Protocol_Error,
           "Invalid Subscribe options: No Local is not allowed for shared subscriptions",
         );
       }
@@ -1064,7 +1091,10 @@ function deserializeSubscribePacket(
   // [MQTT-3.8.3-2] The payload of a SUBSCRIBE packet must contain at least one
   // topic filter.
   if (ret.subscriptions.length === 0) {
-    throw new Error("SUBSCRIBE must contain at least one topic filter");
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
+      "SUBSCRIBE must contain at least one topic filter",
+    );
   }
 
   return ret;
@@ -1139,7 +1169,10 @@ function deserializeUnsubscribePacket(
   // [MQTT-3.10.3-2] The payload of an UNSUBSCRIBE packet must contain at least
   // one topic filter.
   if (ret.topic_filters.length === 0) {
-    throw new Error("UNSUBSCRIBE must contain at least one topic filter");
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
+      "UNSUBSCRIBE must contain at least one topic filter",
+    );
   }
 
   return ret;
@@ -1183,11 +1216,7 @@ function deserializeUnsubAckPacket(
   return ret;
 }
 
-/**
- * 3.14 Deserializes a DISCONNECT packet.
- * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901205}
- */
-export function deserializeDisconnectPacket(
+function deserializeDisconnectPayload(
   fixedHeader: FixedHeader,
   r: DataReader,
 ): DisconnectPacket {
@@ -1219,10 +1248,24 @@ export function deserializeDisconnectPacket(
 }
 
 /**
- * 3.15 Deserializes an AUTH packet.
- * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901217}
+ * 3.14 Deserializes a DISCONNECT packet.
+ * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901205}
  */
-export function deserializeAuthPacket(
+export function deserializeDisconnectPacket(
+  fixedHeader: FixedHeader,
+  reader: DataReader,
+): DisconnectPacket {
+  const r = reader.getDataReader(fixedHeader.length);
+  const packet = deserializeDisconnectPayload(fixedHeader, r);
+  if (r.hasMoreData) {
+    throw new Error(
+      `Malformed ${fixedHeader.type} packet: ${r.remainingSize} unexpected trailing byte(s)`,
+    );
+  }
+  return packet;
+}
+
+function deserializeAuthPayload(
   fixedHeader: FixedHeader,
   r: DataReader,
 ): AuthPacket {
@@ -1241,12 +1284,40 @@ export function deserializeAuthPacket(
 
   ret.reason_code = readReasonCode<AuthReasonCode>(r, AuthReasonCode, "AUTH");
 
-  const props = readProperties(r, undefined, AuthProperties);
+  // 3.15.2.2.1 Property Length is mandatory whenever Remaining Length > 0.
+  const props = readProperties(r, undefined, AuthProperties, true);
   if (props !== undefined) {
     ret.properties = props;
   }
+  if (
+    props?.authentication_data !== undefined &&
+    props.authentication_method === undefined
+  ) {
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
+      "AUTH Authentication Data requires an Authentication Method",
+    );
+  }
 
   return ret;
+}
+
+/**
+ * 3.15 Deserializes an AUTH packet.
+ * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901217}
+ */
+export function deserializeAuthPacket(
+  fixedHeader: FixedHeader,
+  reader: DataReader,
+): AuthPacket {
+  const r = reader.getDataReader(fixedHeader.length);
+  const packet = deserializeAuthPayload(fixedHeader, r);
+  if (r.hasMoreData) {
+    throw new Error(
+      `Malformed ${fixedHeader.type} packet: ${r.remainingSize} unexpected trailing byte(s)`,
+    );
+  }
+  return packet;
 }
 /**
  * Deserializes any MQTT packet from binary data.
@@ -1315,10 +1386,10 @@ export function deserializePacket(
       packet = { type: fixedHeader.type };
       break;
     case ControlPacketType.Disconnect:
-      packet = deserializeDisconnectPacket(fixedHeader, r);
+      packet = deserializeDisconnectPayload(fixedHeader, r);
       break;
     case ControlPacketType.Auth:
-      packet = deserializeAuthPacket(fixedHeader, r);
+      packet = deserializeAuthPayload(fixedHeader, r);
       break;
   }
   if (packet === undefined) {

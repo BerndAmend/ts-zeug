@@ -59,7 +59,7 @@ export enum QoS {
 /**
  * 3.3.2.3.2 https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901111
  */
-export const enum PayloadFormatIndicator {
+export enum PayloadFormatIndicator {
   Binary, // default
   UTF8,
 }
@@ -238,6 +238,24 @@ export enum DisconnectReasonCode {
 }
 
 /**
+ * A protocol violation detected while deserializing incoming bytes. The reason
+ * maps directly to the DISCONNECT code the client must send.
+ */
+export class MqttProtocolError extends Error {
+  readonly reason: DisconnectReasonCode;
+
+  constructor(
+    reason: DisconnectReasonCode,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "MqttProtocolError";
+    this.reason = reason;
+  }
+}
+
+/**
  * 3.15.2.1
  * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901220}
  */
@@ -271,7 +289,7 @@ export type Milliseconds = Branded<number, "Milliseconds">;
 /** A branded number representing time in seconds. */
 export type Seconds = Branded<number, "Seconds">;
 /**
- * 0 <= PacketIdentifier <= 65535
+ * 1 <= PacketIdentifier <= 65535
  */
 export type PacketIdentifier = Branded<number, "PacketIdentifier">;
 
@@ -487,8 +505,9 @@ export type ConnectPacket = {
       // 3.1.3.2
       will_delay_interval?: Seconds; // 3.1.3.2.2
       /**
-       * 3.1.3.2.3 automatically determined by the type of the payload
-       * ignored when serializing
+       * 3.1.3.2.3 Defaults to PayloadFormatIndicator.UTF8 when the payload is a
+       * string and this property is omitted; explicit values are serialized as
+       * provided.
        */
       payload_format_indicator?: PayloadFormatIndicator;
       message_expiry_interval?: Seconds; // 3.1.3.2.4
@@ -557,8 +576,9 @@ export type PublishPacket = {
   payload?: DataReader | string | Uint8Array; // 3.3.3
   properties?: {
     /**
-     * 3.3.2.3.2 automatically determined by the type of the payload
-     * ignored when serializing
+     * 3.3.2.3.2 Defaults to PayloadFormatIndicator.UTF8 when the payload is a
+     * string and this property is omitted; explicit values are serialized as
+     * provided.
      */
     payload_format_indicator?: PayloadFormatIndicator;
     message_expiry_interval?: Seconds; // 3.3.2.3.3
@@ -648,7 +668,7 @@ export type SubscribePacket = {
     retain_as_published?: boolean;
   }[];
   properties?: {
-    subscription_identifier?: number; // 3.8.2.1.2 - 0 and undefined -> don't transfer the property
+    subscription_identifier?: number; // 3.8.2.1.2 - must be 1..268,435,455 when specified
     user_properties?: UserProperty[]; // 3.8.2.1.3
   };
 };

@@ -6,6 +6,7 @@ import {
   type AllPacket,
   DisconnectReasonCode,
   type FixedHeader,
+  MqttProtocolError,
 } from "./packets.ts";
 import {
   deserializePacket,
@@ -14,26 +15,10 @@ import {
   type TopicAliasResolver,
 } from "./deserialize.ts";
 
+export { MqttProtocolError } from "./packets.ts";
+
 /** Maximum fixed header size: one type byte plus a four byte varint. */
 const MAX_FIXED_HEADER_SIZE = 5;
-
-/**
- * A protocol violation detected while deserializing incoming bytes. The reason
- * maps directly to the DISCONNECT code the client must send.
- */
-export class MqttProtocolError extends Error {
-  readonly reason: DisconnectReasonCode;
-
-  constructor(
-    reason: DisconnectReasonCode,
-    message: string,
-    options?: ErrorOptions,
-  ) {
-    super(message, options);
-    this.name = "MqttProtocolError";
-    this.reason = reason;
-  }
-}
 
 /**
  * Upper bound for the buffer allocated as soon as the packet size is known.

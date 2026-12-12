@@ -19,6 +19,11 @@ export class TopicAliasMapper {
   }
 
   set maximum(value: number) {
+    if (!Number.isInteger(value) || value < 0 || value > 65535) {
+      throw new RangeError(
+        `Invalid Topic Alias Maximum: ${value}, must be an integer between 0 and 65535`,
+      );
+    }
     this.#maximum = value;
     this.reset();
   }
@@ -42,17 +47,45 @@ export class TopicAliasMapper {
     const existing = this.#topicToAlias.get(topic);
     if (existing !== undefined) return { topic: "", topic_alias: existing };
 
-    const alias =
-      this.#aliasToTopic.size < this.#maximum
-        ? this.#aliasToTopic.size + 1
-        : this.#aliasToTopic.keys().next().value;
+    let alias: number | undefined;
+    if (this.#aliasToTopic.size < this.#maximum) {
+      const next = this.#aliasToTopic.size + 1;
+      if (!this.#aliasToTopic.has(next)) {
+        alias = next;
+      } else {
+        for (let candidate = 1; candidate <= this.#maximum; candidate++) {
+          if (!this.#aliasToTopic.has(candidate)) {
+            alias = candidate;
+            break;
+          }
+        }
+      }
+    } else {
+      alias = this.#aliasToTopic.keys().next().value;
+    }
     return alias === undefined ? undefined : { topic_alias: alias };
   }
 
   /** Records a successfully serialized and queued PUBLISH in wire order. */
   commitPublish(topic: string, preview: AliasPreview): void {
+    if (this.#maximum === 0 || topic === "") return;
     const alias = preview.topic_alias;
-    if (preview.topic === "" && alias === this.#lastAlias) return;
+    if (!Number.isInteger(alias) || alias < 1 || alias > this.#maximum) {
+      throw new RangeError(
+        `Invalid Topic Alias: ${alias}, must be an integer between 1 and ${this.#maximum}`,
+      );
+    }
+    if (
+      preview.topic === "" &&
+      alias === this.#lastAlias &&
+      this.#aliasToTopic.get(alias) === topic
+    ) {
+      return;
+    }
+    const oldAlias = this.#topicToAlias.get(topic);
+    if (oldAlias !== undefined && oldAlias !== alias) {
+      this.#aliasToTopic.delete(oldAlias);
+    }
     const previous = this.#aliasToTopic.get(alias);
     if (previous !== topic) {
       if (previous !== undefined) this.#topicToAlias.delete(previous);

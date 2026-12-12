@@ -1,5 +1,5 @@
 /**
- * MQTT 5.0 client implementation for Deno.
+ * MQTT 5.0 client implementation.
  * Provides packet types, serialization, deserialization, and client functionality.
  *
  * @module
