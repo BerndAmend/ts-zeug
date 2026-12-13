@@ -28,14 +28,11 @@ type MockBrokerOptions = {
     ctx: MockBrokerHandle,
   ) => Promise<void> | void;
   onWritableClose?: () => Promise<void> | void;
-  onWritableAbort?: (reason: unknown) => void;
-  onReadablePull?: () => void;
 };
 
 type MockBrokerHandle = {
   sent: m.AllPacket[];
   send: (bytes: Uint8Array) => void;
-  sendPacket: (packet: m.AllPacket) => void;
   closeReadable: () => void;
   closedWritable: boolean;
   abortedWritable: boolean;
@@ -50,9 +47,6 @@ function installMockWebSocketStream(
     sent: [],
     send: () => {
       throw new Error("broker readable not initialized");
-    },
-    sendPacket: (packet) => {
-      handle.send(m.serialize(packet, new m.Writer()));
     },
     closeReadable: () => {
       throw new Error("broker readable not initialized");
@@ -94,9 +88,6 @@ function installMockWebSocketStream(
                 );
               }
             },
-            pull() {
-              options.onReadablePull?.();
-            },
           },
           { highWaterMark: 1 },
         );
@@ -117,9 +108,8 @@ function installMockWebSocketStream(
             handle.closedWritable = true;
             await options.onWritableClose?.();
           },
-          abort(reason) {
+          abort() {
             handle.abortedWritable = true;
-            options.onWritableAbort?.(reason);
           },
         });
 

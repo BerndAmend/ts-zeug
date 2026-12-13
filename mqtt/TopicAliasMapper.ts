@@ -39,16 +39,20 @@ export class TopicAliasMapper {
     this.#lastAlias = undefined;
   }
 
-  /**
-   * Reserves an explicitly chosen alias so automatic aliasing will not reuse
-   * or evict it for the remainder of the connection.
-   */
-  reserveExplicit(alias: number): void {
+  #assertAlias(alias: number): void {
     if (!Number.isInteger(alias) || alias < 1 || alias > this.#maximum) {
       throw new RangeError(
         `Invalid Topic Alias: ${alias}, must be an integer between 1 and ${this.#maximum}`,
       );
     }
+  }
+
+  /**
+   * Reserves an explicitly chosen alias so automatic aliasing will not reuse
+   * or evict it for the remainder of the connection.
+   */
+  reserveExplicit(alias: number): void {
+    this.#assertAlias(alias);
     this.#reserved.add(alias);
     const existingTopic = this.#aliasToTopic.get(alias);
     if (existingTopic !== undefined) {
@@ -82,14 +86,6 @@ export class TopicAliasMapper {
       if (this.#nextAlias <= this.#maximum) {
         return { topic_alias: this.#nextAlias };
       }
-      for (let candidate = 1; candidate <= this.#maximum; candidate++) {
-        if (
-          !this.#reserved.has(candidate) &&
-          !this.#aliasToTopic.has(candidate)
-        ) {
-          return { topic_alias: candidate };
-        }
-      }
     }
     const lruAlias = this.#aliasToTopic.keys().next().value;
     return lruAlias === undefined ? undefined : { topic_alias: lruAlias };
@@ -99,11 +95,7 @@ export class TopicAliasMapper {
   commitPublish(topic: string, preview: AliasPreview): void {
     if (this.#maximum === 0 || topic === "") return;
     const alias = preview.topic_alias;
-    if (!Number.isInteger(alias) || alias < 1 || alias > this.#maximum) {
-      throw new RangeError(
-        `Invalid Topic Alias: ${alias}, must be an integer between 1 and ${this.#maximum}`,
-      );
-    }
+    this.#assertAlias(alias);
     if (
       preview.topic === "" &&
       alias === this.#lastAlias &&
@@ -114,6 +106,7 @@ export class TopicAliasMapper {
     const oldAlias = this.#topicToAlias.get(topic);
     if (oldAlias !== undefined && oldAlias !== alias) {
       this.#aliasToTopic.delete(oldAlias);
+      if (oldAlias < this.#nextAlias) this.#nextAlias = oldAlias;
     }
     const previous = this.#aliasToTopic.get(alias);
     if (previous !== topic) {
@@ -122,6 +115,7 @@ export class TopicAliasMapper {
     }
     this.#aliasToTopic.delete(alias);
     this.#aliasToTopic.set(alias, topic);
+    if (alias === this.#nextAlias) this.#nextAlias++;
     this.#lastAlias = alias;
   }
 }

@@ -4,6 +4,7 @@
  */
 import { expect, inject, test } from "vitest";
 import "../browser_test_config.ts";
+import { deadline } from "../helper/mod.ts";
 import { connectTcp } from "../helper/socket.ts";
 import {
   asClientID,
@@ -11,9 +12,10 @@ import {
   asTopicFilter,
   Client,
   ControlPacketType,
+  type Milliseconds,
   QoS,
+  type Seconds,
 } from "./mod.ts";
-import type { Milliseconds, Seconds } from "./packets.ts";
 
 test("MQTT over WebSocket round-trips a QoS 0 publish in the browser", async () => {
   const brokerUrl = inject("browserBrokerUrl");
@@ -26,20 +28,19 @@ test("MQTT over WebSocket round-trips a QoS 0 publish in the browser", async () 
     { reconnectTime: 0 as Milliseconds },
   );
   const reader = client.readable.getReader();
-  const nextPacket = async (expected: ControlPacketType) => {
-    const timeout = new Promise<never>((_, reject) => {
-      setTimeout(() => {
-        reject(new Error(`timed out waiting for packet ${expected}`));
-      }, 5_000);
-    });
-    while (true) {
-      const { done, value } = await Promise.race([reader.read(), timeout]);
-      expect(done).toBe(false);
-      if (!done && value.type === expected) {
-        return value;
-      }
-    }
-  };
+  const nextPacket = (expected: ControlPacketType) =>
+    deadline(
+      (async () => {
+        while (true) {
+          const { done, value } = await reader.read();
+          expect(done).toBe(false);
+          if (!done && value.type === expected) {
+            return value;
+          }
+        }
+      })(),
+      5_000,
+    );
   try {
     await nextPacket(ControlPacketType.ConnAck);
     await client.subscribe({

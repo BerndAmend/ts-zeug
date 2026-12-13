@@ -76,7 +76,6 @@ export class Mosquitto {
   brokerBindAddress: string;
 
   #tempDir: string | undefined;
-  #configFilename: string | undefined;
   #child: ChildProcess | undefined;
   #startError: Error | undefined;
   #exitPromise: Promise<void> | undefined;
@@ -99,11 +98,8 @@ export class Mosquitto {
   #writeMosquittoConfig(): string {
     if (this.#tempDir === undefined || !existsSync(this.#tempDir)) {
       this.#tempDir = mkdtempSync(join(tmpdir(), "ts-zeug-mosquitto-"));
-      this.#configFilename = join(this.#tempDir, "mosquitto.conf");
     }
-    const configFilename = this.#configFilename ??
-      join(this.#tempDir, "mosquitto.conf");
-    this.#configFilename = configFilename;
+    const configFilename = join(this.#tempDir, "mosquitto.conf");
     const config = `persistent_client_expiration 1d
 set_tcp_nodelay true
 max_packet_size 16777216
@@ -202,7 +198,6 @@ protocol websockets
     if (this.#tempDir === undefined) return;
     const dir = this.#tempDir;
     this.#tempDir = undefined;
-    this.#configFilename = undefined;
     try {
       rmSync(dir, { recursive: true, force: true });
     } catch {

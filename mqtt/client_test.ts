@@ -6,20 +6,27 @@
  */
 import net from "node:net";
 import { afterAll, beforeAll, describe, test } from "vitest";
-import { deadline } from "../helper/mod.ts";
+import { deadline, delay } from "../helper/mod.ts";
 import { assert, assertEquals } from "../test_util.ts";
 import {
+  type AllPacket,
   asClientID,
   asTopic,
   asTopicFilter,
   Client,
   ControlPacketType,
+  type CustomPackets,
+  type CustomPacketType,
+  type Milliseconds,
   PublishDeserializeOptions,
   QoS,
+  type Seconds,
 } from "./mod.ts";
 import { findMosquitto, Mosquitto } from "./Mosquitto.ts";
-import type { CustomPackets, CustomPacketType } from "./ClientSource.ts";
-import type { AllPacket, Milliseconds, Seconds } from "./packets.ts";
+
+function countResources(kind: string): number {
+  return process.getActiveResourcesInfo().filter((r) => r === kind).length;
+}
 
 function getFreePortPair(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -64,7 +71,7 @@ async function waitForPort(port: number, timeoutMs = 10_000): Promise<void> {
       });
     });
     if (ok) return;
-    await new Promise((r) => setTimeout(r, 50));
+    await delay(50);
   }
   throw new Error(`Mosquitto did not open port ${port} within ${timeoutMs}ms`);
 }
@@ -250,8 +257,6 @@ describe.skipIf(!hasMosquitto)("MQTT Client (QoS 0 against Mosquitto)", () => {
 
   for (const transport of ["tcp", "ws"] as const) {
     test(`cleanly closes with active keepalive ping timer over ${transport}`, async () => {
-      const countResources = (kind: string) =>
-        process.getActiveResourcesInfo().filter((r) => r === kind).length;
       const url = transport === "tcp" ? tcpUrl : wsUrl;
       const baselineTimeouts = countResources("Timeout");
       const baselineSockets = countResources("TCPSocketWrap");
@@ -271,7 +276,7 @@ describe.skipIf(!hasMosquitto)("MQTT Client (QoS 0 against Mosquitto)", () => {
       try {
         await nextPacketOfType(reader, ControlPacketType.ConnAck);
         // Wait past one keepalive interval so at least one PINGREQ/PINGRESP cycle runs.
-        await new Promise((r) => setTimeout(r, 1_100));
+        await delay(1_100);
         assert(client.isConnected);
       } finally {
         await deadline(client.close(), 2_000);
@@ -283,7 +288,7 @@ describe.skipIf(!hasMosquitto)("MQTT Client (QoS 0 against Mosquitto)", () => {
       }
       assert(!client.isConnected);
       // Let microtask/close teardown of the underlying socket complete.
-      await new Promise((r) => setTimeout(r, 50));
+      await delay(50);
       assert(
         countResources("Timeout") <= baselineTimeouts,
         `expected no leaked Timeout handles after closing ${transport} client`,
@@ -295,8 +300,6 @@ describe.skipIf(!hasMosquitto)("MQTT Client (QoS 0 against Mosquitto)", () => {
     });
 
     test(`await using cleanly disposes active keepalive ping timer over ${transport} after breaking out of for-await`, async () => {
-      const countResources = (kind: string) =>
-        process.getActiveResourcesInfo().filter((r) => r === kind).length;
       const url = transport === "tcp" ? tcpUrl : wsUrl;
       const baselineTimeouts = countResources("Timeout");
       const baselineSockets = countResources("TCPSocketWrap");
@@ -316,13 +319,13 @@ describe.skipIf(!hasMosquitto)("MQTT Client (QoS 0 against Mosquitto)", () => {
         clientRef = client;
         for await (const packet of client.readable) {
           if (packet.type === ControlPacketType.ConnAck) {
-            await new Promise((r) => setTimeout(r, 1_100));
+            await delay(1_100);
             break;
           }
         }
       }
       assert(!clientRef.isConnected);
-      await new Promise((r) => setTimeout(r, 50));
+      await delay(50);
       assert(
         countResources("Timeout") <= baselineTimeouts,
         `expected no leaked Timeout handles after await using over ${transport}`,
