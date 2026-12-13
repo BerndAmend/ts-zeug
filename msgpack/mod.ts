@@ -15,7 +15,6 @@ import {
 import { isArrayBuffer, isSharedArrayBuffer } from "../helper/internal.ts";
 
 const Formats = {
-  positive_fixint_start: 0x00,
   positive_fixint_end: 0x7f,
 
   fixmap_start: 0x80,
@@ -61,21 +60,22 @@ const Formats = {
   map_32: 0xdf,
 
   negative_fixint_start: 0xe0,
-  negative_fixint_end: 0xff,
 } as const;
 
-const Length = {
-  bit_8: 2 ** 8 - 1,
-  bit_16: 2 ** 16 - 1,
-  bit_32: 2 ** 32 - 1,
-  max_header_length: 1 + 4,
-} as const;
+const MAX_HEADER_LENGTH = 1 + 4;
 
 const Extensions = {
   TimeStamp: -1,
 } as const;
 
 const MAX_DATE_MS = 8_640_000_000_000_000n;
+const TIMESTAMP64_MAX_SEC = 0x4_0000_0000 - 1; // 34-bit unsigned int
+const MIN_INT64 = -(2n ** 63n);
+const MAX_UINT64 = 2n ** 64n - 1n;
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+const textEncoder = /* @__PURE__ */ new TextEncoder();
 
 /** Default maximum container nesting accepted by {@link deserialize}. */
 export const DEFAULT_MAX_DEPTH = 512;
@@ -207,7 +207,7 @@ export class Serializer {
 
   /** Adds a nil (null/undefined) value to the buffer. */
   addNil() {
-    this.#addFormat(Formats.nil);
+    this.#writer.addUint8(Formats.nil);
   }
 
   /**
@@ -215,7 +215,7 @@ export class Serializer {
    * @param value - The boolean to serialize
    */
   addBoolean(value: boolean) {
-    this.#addFormat(value ? Formats.boolean_true : Formats.boolean_false);
+    this.#writer.addUint8(value ? Formats.boolean_true : Formats.boolean_false);
   }
 
   /**
@@ -229,41 +229,40 @@ export class Serializer {
         `addInt expects a safe integer, but got ${num}; use addBigInt for larger values`,
       );
     }
+    this.#addSafeInt(num);
+  }
+
+  #addSafeInt(num: number) {
     if (num >= 0) {
       if (num <= NumericLimits.positive_fixint_max) {
         this.#writer.addUint8(num); // Formats.positive_fixint
       } else if (num <= NumericLimits.uint_8_max) {
-        this.#addFormat(Formats.uint_8);
+        this.#writer.addUint8(Formats.uint_8);
         this.#writer.addUint8(num);
       } else if (num <= NumericLimits.uint_16_max) {
-        this.#addFormat(Formats.uint_16);
+        this.#writer.addUint8(Formats.uint_16);
         this.#writer.addUint16(num);
       } else if (num <= NumericLimits.uint_32_max) {
-        this.#addFormat(Formats.uint_32);
+        this.#writer.addUint8(Formats.uint_32);
         this.#writer.addUint32(num);
       } else {
-        this.#addFormat(Formats.uint_64);
+        this.#writer.addUint8(Formats.uint_64);
         this.#writer.addUint64(num);
       }
+    } else if (num >= NumericLimits.negative_fixint_min) {
+      this.#writer.addUint8(num & 0xff);
+    } else if (num >= NumericLimits.int_8_min) {
+      this.#writer.addUint8(Formats.int_8);
+      this.#writer.addInt8(num);
+    } else if (num >= NumericLimits.int_16_min) {
+      this.#writer.addUint8(Formats.int_16);
+      this.#writer.addInt16(num);
+    } else if (num >= NumericLimits.int_32_min) {
+      this.#writer.addUint8(Formats.int_32);
+      this.#writer.addInt32(num);
     } else {
-      if (num >= NumericLimits.negative_fixint_min) {
-        this.#writer.addUint8(
-          Formats.negative_fixint_start |
-            (num - NumericLimits.negative_fixint_min),
-        );
-      } else if (num >= NumericLimits.int_8_min) {
-        this.#addFormat(Formats.int_8);
-        this.#writer.addInt8(num);
-      } else if (num >= NumericLimits.int_16_min) {
-        this.#addFormat(Formats.int_16);
-        this.#writer.addInt16(num);
-      } else if (num >= NumericLimits.int_32_min) {
-        this.#addFormat(Formats.int_32);
-        this.#writer.addInt32(num);
-      } else {
-        this.#addFormat(Formats.int_64);
-        this.#writer.addInt64(num);
-      }
+      this.#writer.addUint8(Formats.int_64);
+      this.#writer.addInt64(num);
     }
   }
 
@@ -273,21 +272,18 @@ export class Serializer {
    * @param num - The BigInt to serialize
    */
   addBigInt(num: bigint) {
-    if (num < -(2n ** 63n) || num > 2n ** 64n - 1n) {
+    if (num < MIN_INT64 || num > MAX_UINT64) {
       throw new Error(
         `BigInt value ${num} is outside the MessagePack 64-bit range`,
       );
     }
-    if (
-      num >= BigInt(Number.MIN_SAFE_INTEGER) &&
-      num <= BigInt(Number.MAX_SAFE_INTEGER)
-    ) {
-      this.addInt(Number(num));
+    if (num >= MIN_SAFE_BIGINT && num <= MAX_SAFE_BIGINT) {
+      this.#addSafeInt(Number(num));
     } else if (num >= 0n) {
-      this.#addFormat(Formats.uint_64);
+      this.#writer.addUint8(Formats.uint_64);
       this.#writer.addBigUint64(num);
     } else {
-      this.#addFormat(Formats.int_64);
+      this.#writer.addUint8(Formats.int_64);
       this.#writer.addBigInt64(num);
     }
   }
@@ -299,10 +295,10 @@ export class Serializer {
    */
   addFloat32(num: number): void {
     if (Number.isSafeInteger(num)) {
-      this.addInt(num);
+      this.#addSafeInt(num);
       return;
     }
-    this.#addFormat(Formats.float_32);
+    this.#writer.addUint8(Formats.float_32);
     this.#writer.addFloat32(num);
   }
 
@@ -313,10 +309,10 @@ export class Serializer {
    */
   addFloat64(num: number): void {
     if (Number.isSafeInteger(num)) {
-      this.addInt(num);
+      this.#addSafeInt(num);
       return;
     }
-    this.#addFormat(Formats.float_64);
+    this.#writer.addUint8(Formats.float_64);
     this.#writer.addFloat64(num);
   }
 
@@ -326,22 +322,22 @@ export class Serializer {
    * @throws If string length exceeds MessagePack limit (2^32 - 1 bytes)
    */
   addString(str: string) {
-    const encoded = Serializer.#textEncoder.encode(str);
+    const encoded = textEncoder.encode(str);
     const written = encoded.byteLength;
-    if (written > Length.bit_32) {
+    if (written > NumericLimits.uint_32_max) {
       throw new Error(`string length exceeds the limit of msgpack: ${written}`);
     }
-    this.#writer.ensureBufferSize(written + Length.max_header_length);
+    this.#writer.ensureBufferSize(written + MAX_HEADER_LENGTH);
     if (written < 32) {
-      this.#addFormat(Formats.fixstr_start | written);
-    } else if (written <= Length.bit_8) {
-      this.#addFormat(Formats.str_8);
+      this.#writer.addUint8(Formats.fixstr_start | written);
+    } else if (written <= NumericLimits.uint_8_max) {
+      this.#writer.addUint8(Formats.str_8);
       this.#writer.addUint8(written);
-    } else if (written <= Length.bit_16) {
-      this.#addFormat(Formats.str_16);
+    } else if (written <= NumericLimits.uint_16_max) {
+      this.#writer.addUint8(Formats.str_16);
       this.#writer.addUint16(written);
     } else {
-      this.#addFormat(Formats.str_32);
+      this.#writer.addUint8(Formats.str_32);
       this.#writer.addUint32(written);
     }
     this.#writer.addArray(encoded);
@@ -354,20 +350,20 @@ export class Serializer {
    */
   addBinary(array: ArrayBufferView | ArrayBuffer | SharedArrayBuffer) {
     const data = intoUint8Array(array);
-    if (data.byteLength > Length.bit_32) {
+    if (data.byteLength > NumericLimits.uint_32_max) {
       throw new Error(
         `binary length exceeds the limit of msgpack: ${data.byteLength}`,
       );
     }
-    this.#writer.ensureBufferSize(data.byteLength + Length.max_header_length);
-    if (data.byteLength <= Length.bit_8) {
-      this.#addFormat(Formats.bin_8);
+    this.#writer.ensureBufferSize(data.byteLength + MAX_HEADER_LENGTH);
+    if (data.byteLength <= NumericLimits.uint_8_max) {
+      this.#writer.addUint8(Formats.bin_8);
       this.#writer.addUint8(data.byteLength);
-    } else if (data.byteLength <= Length.bit_16) {
-      this.#addFormat(Formats.bin_16);
+    } else if (data.byteLength <= NumericLimits.uint_16_max) {
+      this.#writer.addUint8(Formats.bin_16);
       this.#writer.addUint16(data.byteLength);
     } else {
-      this.#addFormat(Formats.bin_32);
+      this.#writer.addUint8(Formats.bin_32);
       this.#writer.addUint32(data.byteLength);
     }
     this.#writer.addArray(data);
@@ -377,23 +373,13 @@ export class Serializer {
    * the number of objects in the map will be 2*lenInObjects (key+value)
    */
   addMapHeader(lenInObjects: number) {
-    if (
-      !Number.isSafeInteger(lenInObjects) ||
-      lenInObjects < 0 ||
-      lenInObjects > Length.bit_32
-    ) {
-      throw new Error(`Invalid map length: ${lenInObjects}`);
-    }
-    if (lenInObjects < 16) {
-      this.#addFormat(Formats.fixmap_start | lenInObjects);
-    } else if (lenInObjects <= Length.bit_16) {
-      this.#addFormat(Formats.map_16);
-      this.#writer.addUint16(lenInObjects);
-    } else {
-      // the max length of typescript arrays is 2**32-1
-      this.#addFormat(Formats.map_32);
-      this.#writer.addUint32(lenInObjects);
-    }
+    this.#addContainerHeader(
+      lenInObjects,
+      "map",
+      Formats.fixmap_start,
+      Formats.map_16,
+      Formats.map_32,
+    );
   }
 
   /**
@@ -402,22 +388,37 @@ export class Serializer {
    * @param lenInObjects - Number of elements that will follow
    */
   addArrayHeader(lenInObjects: number) {
+    this.#addContainerHeader(
+      lenInObjects,
+      "array",
+      Formats.fixarray_start,
+      Formats.array_16,
+      Formats.array_32,
+    );
+  }
+
+  #addContainerHeader(
+    length: number,
+    kind: "map" | "array",
+    fixStart: number,
+    format16: number,
+    format32: number,
+  ) {
     if (
-      !Number.isSafeInteger(lenInObjects) ||
-      lenInObjects < 0 ||
-      lenInObjects > Length.bit_32
+      !Number.isSafeInteger(length) ||
+      length < 0 ||
+      length > NumericLimits.uint_32_max
     ) {
-      throw new Error(`Invalid array length: ${lenInObjects}`);
+      throw new Error(`Invalid ${kind} length: ${length}`);
     }
-    if (lenInObjects < 16) {
-      this.#addFormat(Formats.fixarray_start | lenInObjects);
-    } else if (lenInObjects <= Length.bit_16) {
-      this.#addFormat(Formats.array_16);
-      this.#writer.addUint16(lenInObjects);
+    if (length < 16) {
+      this.#writer.addUint8(fixStart | length);
+    } else if (length <= NumericLimits.uint_16_max) {
+      this.#writer.addUint8(format16);
+      this.#writer.addUint16(length);
     } else {
-      // the max length of typescript arrays is 2**32-1
-      this.#addFormat(Formats.array_32);
-      this.#writer.addUint32(lenInObjects);
+      this.#writer.addUint8(format32);
+      this.#writer.addUint32(length);
     }
   }
 
@@ -439,33 +440,39 @@ export class Serializer {
     }
 
     const data = intoUint8Array(array);
-    if (data.byteLength > Length.bit_32) {
+    if (data.byteLength > NumericLimits.uint_32_max) {
       throw new Error(
         `extension data length exceeds the limit of msgpack: ${data.byteLength}`,
       );
     }
-    this.#writer.ensureBufferSize(
-      data.byteLength + Length.max_header_length + 1,
-    );
-    if (data.byteLength === 1) {
-      this.#addFormat(Formats.fixext_1);
-    } else if (data.byteLength === 2) {
-      this.#addFormat(Formats.fixext_2);
-    } else if (data.byteLength === 4) {
-      this.#addFormat(Formats.fixext_4);
-    } else if (data.byteLength === 8) {
-      this.#addFormat(Formats.fixext_8);
-    } else if (data.byteLength === 16) {
-      this.#addFormat(Formats.fixext_16);
-    } else if (data.byteLength <= Length.bit_8) {
-      this.#addFormat(Formats.ext_8);
-      this.#writer.addUint8(data.byteLength);
-    } else if (data.byteLength <= Length.bit_16) {
-      this.#addFormat(Formats.ext_16);
-      this.#writer.addUint16(data.byteLength);
-    } else {
-      this.#addFormat(Formats.ext_32);
-      this.#writer.addUint32(data.byteLength);
+    this.#writer.ensureBufferSize(data.byteLength + MAX_HEADER_LENGTH + 1);
+    switch (data.byteLength) {
+      case 1:
+        this.#writer.addUint8(Formats.fixext_1);
+        break;
+      case 2:
+        this.#writer.addUint8(Formats.fixext_2);
+        break;
+      case 4:
+        this.#writer.addUint8(Formats.fixext_4);
+        break;
+      case 8:
+        this.#writer.addUint8(Formats.fixext_8);
+        break;
+      case 16:
+        this.#writer.addUint8(Formats.fixext_16);
+        break;
+      default:
+        if (data.byteLength <= NumericLimits.uint_8_max) {
+          this.#writer.addUint8(Formats.ext_8);
+          this.#writer.addUint8(data.byteLength);
+        } else if (data.byteLength <= NumericLimits.uint_16_max) {
+          this.#writer.addUint8(Formats.ext_16);
+          this.#writer.addUint16(data.byteLength);
+        } else {
+          this.#writer.addUint8(Formats.ext_32);
+          this.#writer.addUint32(data.byteLength);
+        }
     }
     this.#writer.addInt8(typeAsInt8);
     this.#writer.addArray(data);
@@ -476,39 +483,35 @@ export class Serializer {
    * @param date - The Date to serialize
    */
   addDate(date: Date) {
-    if (Number.isNaN(date.getTime())) {
+    const msec = date.getTime();
+    if (Number.isNaN(msec)) {
       throw new Error("Cannot serialize an invalid Date");
     }
-    // The following code ensures nsec is unsigned.
-    const msec = date.getTime();
-    const baseSec = Math.floor(msec / 1e3);
-    const rawNsec = (msec - baseSec * 1e3) * 1e6;
-    const nsecInSec = Math.floor(rawNsec / 1e9);
-    const sec = baseSec + nsecInSec;
-    const nsec = rawNsec - nsecInSec * 1e9;
-
-    const TIMESTAMP32_MAX_SEC = 0x100000000 - 1; // 32-bit unsigned int
-    const TIMESTAMP64_MAX_SEC = 0x400000000 - 1; // 34-bit unsigned int
+    // Modulo arithmetic keeps nsec in [0, 999_000_000] and avoids float
+    // rounding errors from `msec / 1000` near ±8.64e15.
+    const rem = ((msec % 1000) + 1000) % 1000;
+    const sec = (msec - rem) / 1000;
+    const nsec = rem * 1e6;
 
     this.#writer.ensureBufferSize(15);
-    if (sec >= 0 && nsec >= 0 && sec <= TIMESTAMP64_MAX_SEC) {
-      if (nsec === 0 && sec <= TIMESTAMP32_MAX_SEC) {
+    if (sec >= 0 && sec <= TIMESTAMP64_MAX_SEC) {
+      if (nsec === 0 && sec <= NumericLimits.uint_32_max) {
         // timestamp 32 (fixext 4)
-        this.#addFormat(Formats.fixext_4);
+        this.#writer.addUint8(Formats.fixext_4);
         this.#writer.addInt8(Extensions.TimeStamp);
         this.#writer.addUint32(sec);
       } else {
         // timestamp 64 (fixext 8)
         const secHigh = Math.floor(sec / 0x100000000);
         const secLow = sec >>> 0;
-        this.#addFormat(Formats.fixext_8);
+        this.#writer.addUint8(Formats.fixext_8);
         this.#writer.addInt8(Extensions.TimeStamp);
         this.#writer.addUint32(((nsec << 2) | (secHigh & 0x3)) >>> 0);
         this.#writer.addUint32(secLow);
       }
     } else {
       // timestamp 96 (ext 8, length 12)
-      this.#addFormat(Formats.ext_8);
+      this.#writer.addUint8(Formats.ext_8);
       this.#writer.addUint8(12);
       this.#writer.addInt8(Extensions.TimeStamp);
       this.#writer.addUint32(nsec);
@@ -541,10 +544,17 @@ export class Serializer {
         this.addString(arg);
         return;
       case "number":
-        if (options?.serializeNumbersAsFloats && !Number.isInteger(arg)) {
-          this.addFloat32(arg);
+        if (Number.isSafeInteger(arg)) {
+          this.#addSafeInt(arg);
+        } else if (
+          options?.serializeNumbersAsFloats &&
+          !Number.isInteger(arg)
+        ) {
+          this.#writer.addUint8(Formats.float_32);
+          this.#writer.addFloat32(arg);
         } else {
-          this.addFloat64(arg);
+          this.#writer.addUint8(Formats.float_64);
+          this.#writer.addFloat64(arg);
         }
         return;
       case "bigint":
@@ -563,51 +573,59 @@ export class Serializer {
           this.addNil();
           return;
         }
-        if (
-          isArrayBuffer(arg) ||
-          isSharedArrayBuffer(arg) ||
-          arg instanceof Uint8Array ||
-          arg instanceof DataView ||
-          (options?.transferTypedArraysAsBinary && ArrayBuffer.isView(arg))
-        ) {
-          this.addBinary(arg);
-          return;
-        }
-        if (arg instanceof Date) {
-          this.addDate(arg);
-          return;
-        }
-        if (
-          arg instanceof Int8Array ||
-          arg instanceof Uint8ClampedArray ||
-          arg instanceof Int16Array ||
-          arg instanceof Uint16Array ||
-          arg instanceof Int32Array ||
-          arg instanceof Uint32Array ||
-          arg instanceof BigInt64Array ||
-          arg instanceof BigUint64Array ||
-          (typeof Float16Array !== "undefined" &&
-            arg instanceof Float16Array) ||
-          arg instanceof Float32Array ||
-          arg instanceof Float64Array
-        ) {
-          this.addArrayHeader(arg.length);
-          for (const o of arg) {
-            this.#add(o, options);
+        const proto: unknown = Object.getPrototypeOf(arg);
+        const isPlainObject = proto === Object.prototype || proto === null;
+        if (!isPlainObject && !Array.isArray(arg)) {
+          if (ArrayBuffer.isView(arg)) {
+            if (
+              arg instanceof Uint8Array ||
+              arg instanceof DataView ||
+              options?.transferTypedArraysAsBinary ||
+              !("length" in arg)
+            ) {
+              this.addBinary(arg);
+              return;
+            }
+            const typed = arg as
+              | Int8Array
+              | Uint8ClampedArray
+              | Int16Array
+              | Uint16Array
+              | Int32Array
+              | Uint32Array
+              | Float16Array
+              | Float32Array
+              | Float64Array
+              | BigInt64Array
+              | BigUint64Array;
+            this.addArrayHeader(typed.length);
+            for (const o of typed) {
+              this.#add(o, options);
+            }
+            return;
           }
-          return;
-        }
-        if (
-          arg instanceof RegExp ||
-          Error.isError(arg) ||
-          arg instanceof WeakMap ||
-          arg instanceof WeakSet ||
-          arg instanceof Promise ||
-          arg instanceof URL
-        ) {
-          throw new Error(
-            `Cannot serialize ${Object.prototype.toString.call(arg)}`,
-          );
+          if (arg instanceof Date) {
+            this.addDate(arg);
+            return;
+          }
+          if (!(arg instanceof Map) && !(arg instanceof Set)) {
+            if (isArrayBuffer(arg) || isSharedArrayBuffer(arg)) {
+              this.addBinary(arg);
+              return;
+            }
+            if (
+              arg instanceof RegExp ||
+              Error.isError(arg) ||
+              arg instanceof WeakMap ||
+              arg instanceof WeakSet ||
+              arg instanceof Promise ||
+              arg instanceof URL
+            ) {
+              throw new Error(
+                `Cannot serialize ${Object.prototype.toString.call(arg)}`,
+              );
+            }
+          }
         }
         const seen = (this.#seen ??= new Set<object>());
         if (seen.has(arg)) {
@@ -615,33 +633,36 @@ export class Serializer {
         }
         seen.add(arg);
         try {
-          if (Array.isArray(arg)) {
-            this.addArrayHeader(arg.length);
-            for (const o of arg) {
-              this.#add(o, options);
+          if (!isPlainObject) {
+            if (Array.isArray(arg)) {
+              this.addArrayHeader(arg.length);
+              for (const o of arg) {
+                this.#add(o, options);
+              }
+              return;
             }
-            return;
-          }
-          if (arg instanceof Map) {
-            this.addMapHeader(arg.size);
-            for (const [k, v] of arg) {
-              this.#add(k, options);
-              this.#add(v, options);
+            if (arg instanceof Map) {
+              this.addMapHeader(arg.size);
+              for (const [k, v] of arg) {
+                this.#add(k, options);
+                this.#add(v, options);
+              }
+              return;
             }
-            return;
-          }
-          if (arg instanceof Set) {
-            this.addArrayHeader(arg.size);
-            for (const o of arg) {
-              this.#add(o, options);
+            if (arg instanceof Set) {
+              this.addArrayHeader(arg.size);
+              for (const o of arg) {
+                this.#add(o, options);
+              }
+              return;
             }
-            return;
           }
-          const entries = Object.entries(arg);
-          this.addMapHeader(entries.length);
-          for (const [k, v] of entries) {
-            this.#add(k, options);
-            this.#add(v, options);
+          const record = arg as Record<string, unknown>;
+          const keys = Object.keys(record);
+          this.addMapHeader(keys.length);
+          for (const key of keys) {
+            this.addString(key);
+            this.#add(record[key], options);
           }
         } finally {
           seen.delete(arg);
@@ -653,12 +674,7 @@ export class Serializer {
     }
   }
 
-  #addFormat(format: number) {
-    this.#writer.addUint8(format);
-  }
-
   #writer: DataWriter;
-  static #textEncoder = /* @__PURE__ */ new TextEncoder();
   #seen?: Set<object>;
 }
 
@@ -686,6 +702,20 @@ export function serialize(
   return s.getCopy();
 }
 
+function validateNonNegativeInteger(name: string, value: number): void {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+}
+
+function validateTimestampNsec(nsec: number): void {
+  if (nsec > 999_999_999) {
+    throw new Error(
+      `Invalid MessagePack timestamp nanoseconds: ${nsec} (must be <= 999999999)`,
+    );
+  }
+}
+
 /**
  * https://github.com/msgpack/msgpack/blob/master/spec.md#timestamp-extension-type
  */
@@ -693,14 +723,6 @@ function deserializeTimestampExtension(
   reader: DataReader,
   extensionHandler?: (type: number, data: DataReader) => unknown,
 ): unknown {
-  const validateNsec = (nsec: number) => {
-    if (nsec > 999_999_999) {
-      throw new Error(
-        `Invalid MessagePack timestamp nanoseconds: ${nsec} (must be <= 999999999)`,
-      );
-    }
-  };
-
   const startPos = reader.pos;
   switch (reader.remainingSize) {
     case 4: {
@@ -712,13 +734,13 @@ function deserializeTimestampExtension(
       const secLow32 = reader.getUint32();
       const sec = (nsec30AndSecHigh2 & 0x3) * 0x100000000 + secLow32;
       const nsec = nsec30AndSecHigh2 >>> 2;
-      validateNsec(nsec);
+      validateTimestampNsec(nsec);
       return new Date(sec * 1e3 + Math.trunc(nsec / 1e6));
     }
     case 12: {
       const nsec = reader.getUint32();
       const sec = reader.getBigInt64();
-      validateNsec(nsec);
+      validateTimestampNsec(nsec);
       const ms = sec * 1000n + BigInt(Math.trunc(nsec / 1e6));
       if (ms < -MAX_DATE_MS || ms > MAX_DATE_MS) {
         if (extensionHandler !== undefined) {
@@ -785,9 +807,7 @@ export function deserialize(
   options?: DeserializeOptions,
 ): unknown {
   const maxDepth = options?.maxDepth ?? DEFAULT_MAX_DEPTH;
-  if (!Number.isInteger(maxDepth) || maxDepth < 0) {
-    throw new Error("maxDepth must be a non-negative integer");
-  }
+  validateNonNegativeInteger("maxDepth", maxDepth);
   const mapMode = options?.mapMode ?? "object";
   const isStreamReader = buffer instanceof DataReader;
   const reader = isStreamReader ? buffer : new DataReader(buffer);
@@ -806,7 +826,9 @@ export function deserialize(
   const originalLittleEndian = reader.littleEndian;
   reader.littleEndian = false;
   try {
-    const handleExtension = (type: number, extReader: DataReader) => {
+    const handleExtension = (length: number) => {
+      const type = reader.getInt8();
+      const extReader = reader.getDataReader(length);
       if (type === Extensions.TimeStamp) {
         return deserializeTimestampExtension(extReader, extensionHandler);
       }
@@ -835,7 +857,7 @@ export function deserialize(
     };
     const handleMap = (length: number) => {
       // Every key and value needs at least one byte.
-      if (length > Math.floor(reader.remainingSize / 2)) {
+      if (length * 2 > reader.remainingSize) {
         throw new IncompleteDataError(
           `map length ${length} exceeds the remaining ${reader.remainingSize} bytes`,
         );
@@ -864,9 +886,9 @@ export function deserialize(
         depth--;
         return result;
       }
-      const entries: [unknown, unknown][] = [];
+      const entries = new Array<[unknown, unknown]>(length);
       for (let i = 0; i < length; ++i) {
-        entries.push([next(), next()]);
+        entries[i] = [next(), next()];
       }
       const result: Record<string | number, unknown> = {};
       for (const [key, value] of entries) {
@@ -882,27 +904,20 @@ export function deserialize(
 
     const next = () => {
       const format = reader.getUint8();
-      // Formats.positive_fixint
       if (format <= Formats.positive_fixint_end) {
         return format;
       }
-      // Formats.negative_fixint
       if (format >= Formats.negative_fixint_start) {
-        return (format & 0b1_1111) + NumericLimits.negative_fixint_min;
+        return format - 0x100;
       }
-
-      // Formats.fixmap:
-      if ((format & 0b1111_0000) === Formats.fixmap_start) {
-        return handleMap(format & 0b1111);
+      if (format <= Formats.fixmap_end) {
+        return handleMap(format & 0x0f);
       }
-
-      // Formats.fixarray:
-      if ((format & 0b1111_0000) === Formats.fixarray_start) {
-        return handleArray(format & 0b1111);
+      if (format <= Formats.fixarray_end) {
+        return handleArray(format & 0x0f);
       }
-
-      if ((format & 0b1110_0000) === Formats.fixstr_start) {
-        return reader.getUTF8String(format & 0b1_1111);
+      if (format <= Formats.fixstr_end) {
+        return reader.getUTF8String(format & 0x1f);
       }
 
       switch (format) {
@@ -920,21 +935,12 @@ export function deserialize(
           return reader.getUint8Array(reader.getUint16());
         case Formats.bin_32:
           return reader.getUint8Array(reader.getUint32());
-        case Formats.ext_8: {
-          const length = reader.getUint8();
-          const type = reader.getInt8();
-          return handleExtension(type, reader.getDataReader(length));
-        }
-        case Formats.ext_16: {
-          const length = reader.getUint16();
-          const type = reader.getInt8();
-          return handleExtension(type, reader.getDataReader(length));
-        }
-        case Formats.ext_32: {
-          const length = reader.getUint32();
-          const type = reader.getInt8();
-          return handleExtension(type, reader.getDataReader(length));
-        }
+        case Formats.ext_8:
+          return handleExtension(reader.getUint8());
+        case Formats.ext_16:
+          return handleExtension(reader.getUint16());
+        case Formats.ext_32:
+          return handleExtension(reader.getUint32());
         case Formats.float_32:
           return reader.getFloat32();
         case Formats.float_64:
@@ -956,15 +962,15 @@ export function deserialize(
         case Formats.int_64:
           return reader.getBigIntOrInt64();
         case Formats.fixext_1:
-          return handleExtension(reader.getInt8(), reader.getDataReader(1));
+          return handleExtension(1);
         case Formats.fixext_2:
-          return handleExtension(reader.getInt8(), reader.getDataReader(2));
+          return handleExtension(2);
         case Formats.fixext_4:
-          return handleExtension(reader.getInt8(), reader.getDataReader(4));
+          return handleExtension(4);
         case Formats.fixext_8:
-          return handleExtension(reader.getInt8(), reader.getDataReader(8));
+          return handleExtension(8);
         case Formats.fixext_16:
-          return handleExtension(reader.getInt8(), reader.getDataReader(16));
+          return handleExtension(16);
         case Formats.str_8:
           return reader.getUTF8String(reader.getUint8());
         case Formats.str_16:
@@ -1033,9 +1039,10 @@ class MessageFramer {
 
   /** Consumes input up to the end of one value or the end of this chunk. */
   read(chunk: Uint8Array, start: number): number {
-    const limit = this.#maxSize === 0
-      ? chunk.length
-      : Math.min(chunk.length, start + this.#maxSize - this.#size);
+    const limit =
+      this.#maxSize === 0
+        ? chunk.length
+        : Math.min(chunk.length, start + this.#maxSize - this.#size);
     let offset = start;
     while (offset < limit && !this.complete) {
       if (this.#payloadBytes > 0) {
@@ -1066,11 +1073,6 @@ class MessageFramer {
       }
     }
     this.#size += offset - start;
-    if (!this.complete && this.#maxSize > 0 && this.#size === this.#maxSize) {
-      throw new Error(
-        `MessagePack message exceeds the configured maximum of ${this.#maxSize} bytes`,
-      );
-    }
     return offset;
   }
 
@@ -1215,12 +1217,8 @@ export class DeserializerStream extends TransformStream<Uint8Array, unknown> {
     const maxSize = options?.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE;
     const maxDepth = options?.maxDepth ?? DEFAULT_MAX_DEPTH;
     const mapMode = options?.mapMode ?? "object";
-    if (!Number.isInteger(maxSize) || maxSize < 0) {
-      throw new Error("maxMessageSize must be a non-negative integer");
-    }
-    if (!Number.isInteger(maxDepth) || maxDepth < 0) {
-      throw new Error("maxDepth must be a non-negative integer");
-    }
+    validateNonNegativeInteger("maxMessageSize", maxSize);
+    validateNonNegativeInteger("maxDepth", maxDepth);
 
     const framer = new MessageFramer(maxSize, maxDepth);
     const decodeOptions: DeserializeOptions = { maxDepth, mapMode };
@@ -1267,19 +1265,30 @@ export class DeserializerStream extends TransformStream<Uint8Array, unknown> {
           if (!partial && extensionHandler === undefined) {
             // Decode complete values directly. A split value falls back to
             // the framer, which keeps its place across subsequent chunks.
+            const bounded = maxSize > 0 && chunk.length - offset > maxSize;
             const reader = new DataReader(
-              chunk.subarray(
-                offset,
-                maxSize === 0 ? undefined : offset + maxSize,
-              ),
+              bounded ? chunk.subarray(offset, offset + maxSize) : chunk,
+              bounded ? 0 : offset,
             );
             try {
-              const value = deserialize(reader, undefined, decodeOptions);
-              controller.enqueue(value);
-              offset += reader.pos;
+              while (reader.hasMoreData) {
+                controller.enqueue(
+                  deserialize(reader, undefined, decodeOptions),
+                );
+                if (bounded) {
+                  offset += reader.pos;
+                  break;
+                }
+              }
+              if (!bounded) {
+                return;
+              }
               continue;
             } catch (error) {
               if (!(error instanceof IncompleteDataError)) throw error;
+              if (!bounded) {
+                offset += reader.pos;
+              }
             }
           }
           const end = framer.read(chunk, offset);

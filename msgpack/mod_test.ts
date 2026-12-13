@@ -157,26 +157,7 @@ test("serializeTest", () => {
         nein: "123456789012345678901234567890",
       },
       äß: new Uint8Array([
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        0,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0,
       ]),
       something: "123456789012345678901234567890",
     },
@@ -281,9 +262,18 @@ test("msgpack: Date timestamp 32 and 96 roundtrip", () => {
   const d32 = new Date(12345 * 1000);
   assertEquals(deserialize(serialize(d32)), d32);
 
-  // timestamp 96: dates before the epoch (negative seconds)
-  const d96 = new Date(-12345 * 1000);
-  assertEquals(deserialize(serialize(d96)), d96);
+  // timestamp 96: dates before the epoch (negative seconds) and extreme Date boundaries
+  for (const ms of [
+    -12345 * 1000,
+    -1,
+    -8_639_999_999_999_999,
+    -8_640_000_000_000_000,
+    8_639_999_999_999_999,
+    8_640_000_000_000_000,
+  ]) {
+    const d96 = new Date(ms);
+    assertEquals(deserialize(serialize(d96)), d96);
+  }
 });
 
 test("msgpack: str_16 and bin_16 boundaries", () => {
@@ -494,54 +484,24 @@ test("msgpack: float encoding encodes safe integers (including -0) as ints and r
 
   // addFloat32/addFloat64 encode safe integers as MessagePack integers, and fractional floats as float32/float64
   const s = new Serializer();
-  s.addFloat32(42);
-  assertEquals(toHexString(s.getBufferView()), "2a");
-  assertEquals(deserialize(s.getBufferView()), 42);
-
-  s.reset();
-  s.addFloat32(0);
-  assertEquals(toHexString(s.getBufferView()), "00");
-  assertEquals(deserialize(s.getBufferView()), 0);
-
-  s.reset();
-  s.addFloat32(-0);
-  assertEquals(toHexString(s.getBufferView()), "00");
-  assertEquals(deserialize(s.getBufferView()), 0);
-
-  s.reset();
-  s.addFloat32(-12);
-  assertEquals(toHexString(s.getBufferView()), "f4");
-  assertEquals(deserialize(s.getBufferView()), -12);
-
-  s.reset();
-  s.addFloat32(1.5);
-  assertEquals(toHexString(s.getBufferView()), "ca3fc00000");
-  assertEquals(deserialize(s.getBufferView()), 1.5);
-
-  s.reset();
-  s.addFloat64(42);
-  assertEquals(toHexString(s.getBufferView()), "2a");
-  assertEquals(deserialize(s.getBufferView()), 42);
-
-  s.reset();
-  s.addFloat64(0);
-  assertEquals(toHexString(s.getBufferView()), "00");
-  assertEquals(deserialize(s.getBufferView()), 0);
-
-  s.reset();
-  s.addFloat64(-0);
-  assertEquals(toHexString(s.getBufferView()), "00");
-  assertEquals(deserialize(s.getBufferView()), 0);
-
-  s.reset();
-  s.addFloat64(-12);
-  assertEquals(toHexString(s.getBufferView()), "f4");
-  assertEquals(deserialize(s.getBufferView()), -12);
-
-  s.reset();
-  s.addFloat64(1.5);
-  assertEquals(toHexString(s.getBufferView()), "cb3ff8000000000000");
-  assertEquals(deserialize(s.getBufferView()), 1.5);
+  const floatCases: ["addFloat32" | "addFloat64", number, string, number][] = [
+    ["addFloat32", 42, "2a", 42],
+    ["addFloat32", 0, "00", 0],
+    ["addFloat32", -0, "00", 0],
+    ["addFloat32", -12, "f4", -12],
+    ["addFloat32", 1.5, "ca3fc00000", 1.5],
+    ["addFloat64", 42, "2a", 42],
+    ["addFloat64", 0, "00", 0],
+    ["addFloat64", -0, "00", 0],
+    ["addFloat64", -12, "f4", -12],
+    ["addFloat64", 1.5, "cb3ff8000000000000", 1.5],
+  ];
+  for (const [method, input, expectedHex, expectedDecoded] of floatCases) {
+    s.reset();
+    s[method](input);
+    assertEquals(toHexString(s.getBufferView()), expectedHex);
+    assertEquals(deserialize(s.getBufferView()), expectedDecoded);
+  }
 
   // Special floats round-trip
   assert(Number.isNaN(deserialize(serialize(NaN))));
@@ -585,14 +545,12 @@ test("msgpack: Timestamp 96 sub-millisecond boundary and out-of-range handling",
   assertEquals(negHalfSec.getTime(), -500);
 
   // Out-of-range Timestamp 96 throws RangeError without extensionHandler
-  for (
-    const [sec, nsec] of [
-      [2n ** 62n, 0],
-      [-(2n ** 62n), 0],
-      [8_640_000_000_000n, 1_000_000],
-      [-8_640_000_000_001n, 999_999_999],
-    ] as [bigint, number][]
-  ) {
+  for (const [sec, nsec] of [
+    [2n ** 62n, 0],
+    [-(2n ** 62n), 0],
+    [8_640_000_000_000n, 1_000_000],
+    [-8_640_000_000_001n, 999_999_999],
+  ] as [bigint, number][]) {
     const bytes = makeTimestamp96(sec, nsec);
     assertThrows(() => deserialize(bytes), RangeError);
 

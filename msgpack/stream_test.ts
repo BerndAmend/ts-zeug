@@ -3,16 +3,28 @@ import { DataReader, IncompleteDataError } from "../helper/mod.ts";
 import { assertEquals } from "../test_util.ts";
 import { DeserializerStream, serialize, Serializer } from "./mod.ts";
 
-test("DeserializerStream - simple messages", async () => {
-  const expected = ["hello", 42, { a: 1 }];
-  const stream = new ReadableStream({
+function streamFrom(chunks: Iterable<Uint8Array>): ReadableStream<Uint8Array> {
+  return new ReadableStream({
     start(controller) {
-      for (const v of expected) {
-        controller.enqueue(serialize(v));
+      for (const chunk of chunks) {
+        controller.enqueue(chunk);
       }
       controller.close();
     },
   });
+}
+
+function splitChunks(data: Uint8Array, chunkSize: number): Uint8Array[] {
+  const chunks: Uint8Array[] = [];
+  for (let i = 0; i < data.length; i += chunkSize) {
+    chunks.push(data.subarray(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+test("DeserializerStream - simple messages", async () => {
+  const expected = ["hello", 42, { a: 1 }];
+  const stream = streamFrom(expected.map((v) => serialize(v)));
 
   const results = await Array.fromAsync(
     stream.pipeThrough(new DeserializerStream()),
@@ -24,17 +36,13 @@ test("DeserializerStream - simple messages", async () => {
 test("DeserializerStream - fragmented messages", async () => {
   const msg1 = serialize("hello world");
   const msg2 = serialize({ foo: "bar", count: 123 });
-
-  const stream = new ReadableStream({
-    start(controller) {
-      controller.enqueue(msg1.subarray(0, 5));
-      controller.enqueue(msg1.subarray(5));
-      controller.enqueue(msg2.subarray(0, 2));
-      controller.enqueue(msg2.subarray(2, 8));
-      controller.enqueue(msg2.subarray(8));
-      controller.close();
-    },
-  });
+  const stream = streamFrom([
+    msg1.subarray(0, 5),
+    msg1.subarray(5),
+    msg2.subarray(0, 2),
+    msg2.subarray(2, 8),
+    msg2.subarray(8),
+  ]);
 
   const results = await Array.fromAsync(
     stream.pipeThrough(new DeserializerStream()),
@@ -49,13 +57,7 @@ test("DeserializerStream - multiple messages in one chunk", async () => {
   for (const v of expected) {
     serializer.addInt(v);
   }
-
-  const stream = new ReadableStream({
-    start(controller) {
-      controller.enqueue(serializer.getBufferView());
-      controller.close();
-    },
-  });
+  const stream = streamFrom([serializer.getBufferView()]);
 
   const results = await Array.fromAsync(
     stream.pipeThrough(new DeserializerStream()),
@@ -64,20 +66,40 @@ test("DeserializerStream - multiple messages in one chunk", async () => {
   assertEquals(results, expected);
 });
 
+test("DeserializerStream - multiple messages with trailing fragment and bounded chunks", async () => {
+  const s = new Serializer();
+  s.add("abcd"); // 5 bytes
+  s.add("efgh"); // 5 bytes
+  s.add("ijkl"); // 5 bytes
+  const all = s.getCopy();
+
+  // Chunk larger than maxMessageSize (bounded fast path) with split trailing message
+  const boundedStream = streamFrom([all.subarray(0, 12), all.subarray(12)]);
+  assertEquals(
+    await Array.fromAsync(
+      boundedStream.pipeThrough(
+        new DeserializerStream(undefined, { maxMessageSize: 5 }),
+      ),
+    ),
+    ["abcd", "efgh", "ijkl"],
+  );
+
+  // Unbounded fast path: two complete messages + partial third message in one chunk
+  const unboundedStream = streamFrom([all.subarray(0, 12), all.subarray(12)]);
+  assertEquals(
+    await Array.fromAsync(
+      unboundedStream.pipeThrough(new DeserializerStream()),
+    ),
+    ["abcd", "efgh", "ijkl"],
+  );
+});
+
 test("DeserializerStream - large messages", async () => {
   const largeData = new Uint8Array(1024 * 1024).fill(0x42);
   const msg = serialize(largeData);
 
   // Chunk it into 16KB chunks
-  const chunkSize = 16 * 1024;
-  const stream = new ReadableStream({
-    start(controller) {
-      for (let i = 0; i < msg.length; i += chunkSize) {
-        controller.enqueue(msg.subarray(i, i + chunkSize));
-      }
-      controller.close();
-    },
-  });
+  const stream = streamFrom(splitChunks(msg, 16 * 1024));
 
   const results = await Array.fromAsync(
     stream.pipeThrough(new DeserializerStream()),
@@ -89,13 +111,10 @@ test("DeserializerStream - large messages", async () => {
 
 test("DeserializerStream calls the extension only once across fragments", async () => {
   let calls = 0;
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(Uint8Array.of(0x92, 0xd4, 1, 42));
-      controller.enqueue(Uint8Array.of(0x02));
-      controller.close();
-    },
-  });
+  const stream = streamFrom([
+    Uint8Array.of(0x92, 0xd4, 1, 42),
+    Uint8Array.of(0x02),
+  ]);
   const results = await Array.fromAsync(
     stream.pipeThrough(
       new DeserializerStream((_type, data) => {
@@ -111,13 +130,7 @@ test("DeserializerStream calls the extension only once across fragments", async 
 test("DeserializerStream reports an extension failure without retrying the handler", async () => {
   const error = new IncompleteDataError("Extension payload is invalid");
   let calls = 0;
-  const input = new ReadableStream({
-    start(controller) {
-      controller.enqueue(Uint8Array.of(0xd4, 1, 42));
-      controller.enqueue(Uint8Array.of(7));
-      controller.close();
-    },
-  });
+  const input = streamFrom([Uint8Array.of(0xd4, 1, 42), Uint8Array.of(7)]);
   const result = Array.fromAsync(
     input.pipeThrough(
       new DeserializerStream(() => {
@@ -135,15 +148,7 @@ test("DeserializerStream decodes a fragmented array once", async () => {
   const encoded = serialize(value);
   const reads = vi.spyOn(DataReader.prototype, "getUint8");
   try {
-    const input = new ReadableStream({
-      start(controller) {
-        for (let offset = 0; offset < encoded.length; offset += 7) {
-          controller.enqueue(encoded.subarray(offset, offset + 7));
-        }
-        controller.enqueue(Uint8Array.of(7));
-        controller.close();
-      },
-    });
+    const input = streamFrom([...splitChunks(encoded, 7), Uint8Array.of(7)]);
     assertEquals(
       await Array.fromAsync(input.pipeThrough(new DeserializerStream())),
       [value, 7],
@@ -188,13 +193,7 @@ test("DeserializerStream accepts exact maxMessageSize and rejects maxMessageSize
   // fixstr(4) = 5 bytes total
   const exact = serialize("abcd");
   assertEquals(exact.byteLength, 5);
-  const okStream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(exact.subarray(0, 2));
-      controller.enqueue(exact.subarray(2));
-      controller.close();
-    },
-  });
+  const okStream = streamFrom([exact.subarray(0, 2), exact.subarray(2)]);
   assertEquals(
     await Array.fromAsync(
       okStream.pipeThrough(
@@ -206,12 +205,7 @@ test("DeserializerStream accepts exact maxMessageSize and rejects maxMessageSize
 
   // fixstr(5) = 6 bytes total -> rejected with maxMessageSize: 5
   const tooBig = serialize("abcde");
-  const badStream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(tooBig.subarray(0, 1));
-      controller.close();
-    },
-  });
+  const badStream = streamFrom([tooBig.subarray(0, 1)]);
   await expect(
     Array.fromAsync(
       badStream.pipeThrough(
@@ -225,14 +219,7 @@ test("DeserializerStream does not over-retain partial buffer on fragmented messa
   const payload = new Uint8Array(1024).fill(0x5a);
   const encoded = serialize(payload);
   // Feed in 300-byte chunks so exponential growth allocates more than encoded.byteLength
-  const input = new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (let i = 0; i < encoded.length; i += 300) {
-        controller.enqueue(encoded.subarray(i, i + 300));
-      }
-      controller.close();
-    },
-  });
+  const input = streamFrom(splitChunks(encoded, 300));
   const results = await Array.fromAsync(
     input.pipeThrough(new DeserializerStream()),
   );
@@ -257,14 +244,11 @@ test("DeserializerStream respects mapMode on direct and fragmented messages", as
   );
 
   // Default ("object"): numeric keys decode to plain object on both paths
-  const defaultStream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(numericMap);
-      controller.enqueue(numericMap.subarray(0, 2));
-      controller.enqueue(numericMap.subarray(2));
-      controller.close();
-    },
-  });
+  const defaultStream = streamFrom([
+    numericMap,
+    numericMap.subarray(0, 2),
+    numericMap.subarray(2),
+  ]);
   const defaultResults = await Array.fromAsync(
     defaultStream.pipeThrough(new DeserializerStream()),
   );
@@ -274,14 +258,11 @@ test("DeserializerStream respects mapMode on direct and fragmented messages", as
   ]);
 
   // "map": forces Map on both direct and fragmented messages
-  const mapStream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(numericMap);
-      controller.enqueue(numericMap.subarray(0, 2));
-      controller.enqueue(numericMap.subarray(2));
-      controller.close();
-    },
-  });
+  const mapStream = streamFrom([
+    numericMap,
+    numericMap.subarray(0, 2),
+    numericMap.subarray(2),
+  ]);
   const mapResults = await Array.fromAsync(
     mapStream.pipeThrough(
       new DeserializerStream(undefined, { mapMode: "map" }),
@@ -299,14 +280,11 @@ test("DeserializerStream respects mapMode on direct and fragmented messages", as
   ]);
 
   // "auto": falls back to Map for non-string/number keys
-  const autoStream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(numericMap);
-      controller.enqueue(nonPrimitiveMap.subarray(0, 2));
-      controller.enqueue(nonPrimitiveMap.subarray(2));
-      controller.close();
-    },
-  });
+  const autoStream = streamFrom([
+    numericMap,
+    nonPrimitiveMap.subarray(0, 2),
+    nonPrimitiveMap.subarray(2),
+  ]);
   const autoResults = await Array.fromAsync(
     autoStream.pipeThrough(
       new DeserializerStream(undefined, { mapMode: "auto" }),
