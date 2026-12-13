@@ -284,13 +284,105 @@ test("msgpack: map_16 and array_16 headers", () => {
   assertEquals(deserialize(serialize(arr)), arr);
 });
 
-test("msgpack: non-string keys retain their wire types", () => {
-  const data = new Map<number | string | undefined, string>([
-    [1, "number"],
-    ["1", "string"],
-    [undefined, "nil"],
-  ]);
-  assertEquals(deserialize(serialize(data)), data);
+test("msgpack: mapMode controls map deserialization", () => {
+  const numericMapBytes = serialize(
+    new Map<number, string>([
+      [0, "zero"],
+      [1, "one"],
+      [-5, "neg"],
+    ]),
+  );
+  const mixedKeyBytes = serialize(
+    new Map<number | string, string>([
+      [0, "zero"],
+      ["name", "test"],
+    ]),
+  );
+  const nonPrimitiveKeyBytes = serialize(
+    new Map<number | string | undefined, string>([
+      [1, "number"],
+      ["1", "string"],
+      [undefined, "nil"],
+    ]),
+  );
+  const stringMapBytes = serialize({ a: 1, nested: { b: 2 } });
+
+  // Default ("object"): string and number keys decode to plain objects
+  const numericDecoded = deserialize(numericMapBytes);
+  assert(!(numericDecoded instanceof Map));
+  assertEquals(numericDecoded, { 0: "zero", 1: "one", "-5": "neg" });
+
+  const mixedDecoded = deserialize(mixedKeyBytes);
+  assert(!(mixedDecoded instanceof Map));
+  assertEquals(mixedDecoded, { 0: "zero", name: "test" });
+
+  // Default ("object"): other key types throw instead of returning a Map
+  assertThrows(
+    () => deserialize(nonPrimitiveKeyBytes),
+    Error,
+    "map key must be string or number, got undefined",
+  );
+  assertThrows(
+    () => deserialize(serialize(new Map([[true, 1]]))),
+    Error,
+    "map key must be string or number, got boolean",
+  );
+  assertThrows(
+    () => deserialize(serialize(new Map([[2n ** 62n, 1]]))),
+    Error,
+    "map key must be string or number, got bigint",
+  );
+
+  // "auto": string and number keys decode to plain objects, other keys fall back to Map
+  const autoNumeric = deserialize(numericMapBytes, undefined, {
+    mapMode: "auto",
+  });
+  assert(!(autoNumeric instanceof Map));
+  assertEquals(autoNumeric, { 0: "zero", 1: "one", "-5": "neg" });
+
+  const autoFallback = deserialize(nonPrimitiveKeyBytes, undefined, {
+    mapMode: "auto",
+  });
+  assert(autoFallback instanceof Map);
+  assertEquals(
+    autoFallback,
+    new Map<number | string | undefined, string>([
+      [1, "number"],
+      ["1", "string"],
+      [undefined, "nil"],
+    ]),
+  );
+
+  // "map": all maps (including empty, string-keyed, and nested) decode to Map
+  const emptyMap = deserialize(serialize({}), undefined, { mapMode: "map" });
+  assert(emptyMap instanceof Map);
+  assertEquals(emptyMap.size, 0);
+
+  const forcedStringMap = deserialize(stringMapBytes, undefined, {
+    mapMode: "map",
+  });
+  assert(forcedStringMap instanceof Map);
+  assertEquals(
+    forcedStringMap,
+    new Map<unknown, unknown>([
+      ["a", 1],
+      ["nested", new Map([["b", 2]])],
+    ]),
+  );
+
+  const forcedNumStrMap = deserialize(
+    serialize(
+      new Map<number | string, string>([
+        [1, "number"],
+        ["1", "string"],
+      ]),
+    ),
+    undefined,
+    { mapMode: "map" },
+  );
+  assert(forcedNumStrMap instanceof Map);
+  assertEquals(forcedNumStrMap.get(1), "number");
+  assertEquals(forcedNumStrMap.get("1"), "string");
 });
 
 test("msgpack: never_used (0xc1) is rejected", () => {

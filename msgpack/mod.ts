@@ -98,6 +98,16 @@ export type SerializeOptions = {
   serializeNumbersAsFloats?: boolean;
 };
 
+/**
+ * Strategy for decoding MessagePack maps in {@link deserialize}:
+ * - `"object"`: Decode maps with `string` or `number` keys to plain objects
+ *   (last value wins on duplicate keys); reject other key types.
+ * - `"auto"`: Decode maps with `string` or `number` keys to plain objects;
+ *   fall back to `Map` when any key has another type.
+ * - `"map"`: Always decode maps to `Map` instances.
+ */
+export type DeserializeMapMode = "object" | "auto" | "map";
+
 /** Options for {@link deserialize}. */
 export type DeserializeOptions = {
   /**
@@ -106,12 +116,19 @@ export type DeserializeOptions = {
    * containers at all.
    */
   maxDepth?: number;
+  /**
+   * Controls how MessagePack maps are decoded (default: `"object"`).
+   * See {@link DeserializeMapMode}.
+   */
+  mapMode?: DeserializeMapMode;
 };
 
 /** Options for {@link DeserializerStream}. */
 export type DeserializerStreamOptions = {
   /** Passed through to {@link deserialize}. */
   maxDepth?: number;
+  /** Passed through to {@link deserialize}. */
+  mapMode?: DeserializeMapMode;
   /**
    * Maximum size in bytes of a single MessagePack message (default:
    * {@link DEFAULT_MAX_MESSAGE_SIZE}, `0` = unlimited).
@@ -736,6 +753,23 @@ function deserializeTimestampExtension(
   }
 }
 
+function setMapObjectProperty(
+  target: Record<string | number, unknown>,
+  key: string | number,
+  value: unknown,
+): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
 /**
  * Deserializes MessagePack binary data to a JavaScript value.
  * Binary and extension payloads are returned as views into `buffer`; copy them
@@ -745,12 +779,14 @@ function deserializeTimestampExtension(
  * 64-bit integers within the JS safe range decode to `number`, wider values to
  * `bigint`. Timestamp extensions decode to `Date`, so sub-millisecond precision
  * is truncated; Timestamp 96 values outside the JS `Date` range delegate to
- * `extensionHandler(-1, data)` when provided or throw a `RangeError`. Maps with
- * only string keys become plain objects (last value wins on duplicate keys);
- * all other maps become `Map` instances.
+ * `extensionHandler(-1, data)` when provided or throw a `RangeError`. By
+ * default (`mapMode: "object"`), maps with `string` or `number` keys become
+ * plain objects (last value wins on duplicate keys) and other key types throw.
+ * Set `mapMode: "auto"` to fall back to `Map` for other key types, or
+ * `mapMode: "map"` to decode all maps as `Map` instances.
  * @param buffer - The binary data to deserialize
  * @param extensionHandler - Optional handler for custom extension types
- * @param options - Deserialization limits
+ * @param options - Deserialization options and limits
  * @returns The deserialized JavaScript value
  * @throws {IncompleteDataError} If the buffer is empty or truncated
  * @example
@@ -767,6 +803,7 @@ export function deserialize(
   if (!Number.isInteger(maxDepth) || maxDepth < 0) {
     throw new Error("maxDepth must be a non-negative integer");
   }
+  const mapMode = options?.mapMode ?? "object";
   const isStreamReader = buffer instanceof DataReader;
   const reader = isStreamReader ? buffer : new DataReader(buffer);
 
@@ -823,30 +860,38 @@ export function deserialize(
           `map length ${length} exceeds the remaining ${reader.remainingSize} bytes`,
         );
       }
-      // MessagePack map keys may be of any type. Maps whose keys are all
-      // strings decode to a plain object (including the empty map), with
-      // repeated keys keeping their last value. Anything else (numeric keys,
-      // compound keys, etc.) becomes a Map.
       return withDepth(() => {
+        if (mapMode === "map") {
+          const result = new Map<unknown, unknown>();
+          for (let i = 0; i < length; ++i) {
+            result.set(next(), next());
+          }
+          return result;
+        }
+        if (mapMode === "object") {
+          const result: Record<string | number, unknown> = {};
+          for (let i = 0; i < length; ++i) {
+            const key = next();
+            if (typeof key !== "string" && typeof key !== "number") {
+              throw new Error(
+                `map key must be string or number, got ${typeof key}`,
+              );
+            }
+            const value = next();
+            setMapObjectProperty(result, key, value);
+          }
+          return result;
+        }
         const entries: [unknown, unknown][] = [];
         for (let i = 0; i < length; ++i) {
           entries.push([next(), next()]);
         }
-        const result: Record<string, unknown> = {};
+        const result: Record<string | number, unknown> = {};
         for (const [key, value] of entries) {
-          if (typeof key !== "string") {
+          if (typeof key !== "string" && typeof key !== "number") {
             return new Map(entries);
           }
-          if (key === "__proto__") {
-            Object.defineProperty(result, key, {
-              value,
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
-          } else {
-            result[key] = value;
-          }
+          setMapObjectProperty(result, key, value);
         }
         return result;
       });
@@ -1186,6 +1231,7 @@ export class DeserializerStream extends TransformStream<Uint8Array, unknown> {
   ) {
     const maxSize = options?.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE;
     const maxDepth = options?.maxDepth ?? DEFAULT_MAX_DEPTH;
+    const mapMode = options?.mapMode ?? "object";
     if (!Number.isInteger(maxSize) || maxSize < 0) {
       throw new Error("maxMessageSize must be a non-negative integer");
     }
@@ -1194,7 +1240,7 @@ export class DeserializerStream extends TransformStream<Uint8Array, unknown> {
     }
 
     const framer = new MessageFramer(maxSize, maxDepth);
-    const decodeOptions = { maxDepth };
+    const decodeOptions: DeserializeOptions = { maxDepth, mapMode };
     let partial: Uint8Array | undefined;
     let partialLength = 0;
 

@@ -241,3 +241,82 @@ test("DeserializerStream does not over-retain partial buffer on fragmented messa
   assertEquals(decoded, payload);
   assertEquals(decoded.buffer.byteLength, encoded.byteLength);
 });
+
+test("DeserializerStream respects mapMode on direct and fragmented messages", async () => {
+  const numericMap = serialize(
+    new Map<number, string>([
+      [0, "zero"],
+      [1, "one"],
+    ]),
+  );
+  const nonPrimitiveMap = serialize(
+    new Map<boolean | number, string>([
+      [true, "yes"],
+      [1, "one"],
+    ]),
+  );
+
+  // Default ("object"): numeric keys decode to plain object on both paths
+  const defaultStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(numericMap);
+      controller.enqueue(numericMap.subarray(0, 2));
+      controller.enqueue(numericMap.subarray(2));
+      controller.close();
+    },
+  });
+  const defaultResults = await Array.fromAsync(
+    defaultStream.pipeThrough(new DeserializerStream()),
+  );
+  assertEquals(defaultResults, [
+    { 0: "zero", 1: "one" },
+    { 0: "zero", 1: "one" },
+  ]);
+
+  // "map": forces Map on both direct and fragmented messages
+  const mapStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(numericMap);
+      controller.enqueue(numericMap.subarray(0, 2));
+      controller.enqueue(numericMap.subarray(2));
+      controller.close();
+    },
+  });
+  const mapResults = await Array.fromAsync(
+    mapStream.pipeThrough(
+      new DeserializerStream(undefined, { mapMode: "map" }),
+    ),
+  );
+  assertEquals(mapResults, [
+    new Map([
+      [0, "zero"],
+      [1, "one"],
+    ]),
+    new Map([
+      [0, "zero"],
+      [1, "one"],
+    ]),
+  ]);
+
+  // "auto": falls back to Map for non-string/number keys
+  const autoStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(numericMap);
+      controller.enqueue(nonPrimitiveMap.subarray(0, 2));
+      controller.enqueue(nonPrimitiveMap.subarray(2));
+      controller.close();
+    },
+  });
+  const autoResults = await Array.fromAsync(
+    autoStream.pipeThrough(
+      new DeserializerStream(undefined, { mapMode: "auto" }),
+    ),
+  );
+  assertEquals(autoResults, [
+    { 0: "zero", 1: "one" },
+    new Map<boolean | number, string>([
+      [true, "yes"],
+      [1, "one"],
+    ]),
+  ]);
+});
