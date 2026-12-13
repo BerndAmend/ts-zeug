@@ -47,10 +47,12 @@ test("toHexString returns correct hex value", () => {
   assertEquals(hex, "000fff");
 });
 
-test("nanoid returns correct length", () => {
+test("nanoid returns correct length and URL-safe alphabet", () => {
   const id = nanoid(10);
   assertEquals(typeof id, "string");
   assertEquals(id.length, 10);
+  expect(id).toMatch(/^[0-9a-zA-Z_-]{10}$/);
+  assertEquals(nanoid().length, 21);
 });
 
 test("DataWriter and DataReader: all types roundtrip", () => {
@@ -389,14 +391,7 @@ test("DataReader littleEndian: reads 64-bit values", () => {
 
   // 2^63 has the sign bit set: unsigned vs signed interpretation differs
   const signBitBytes = new Uint8Array([
-    0x00,
-    0x00,
-    0x00,
-    0x00,
-    0x00,
-    0x00,
-    0x00,
-    0x80,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
   ]);
   const c = new DataReader(signBitBytes, undefined, undefined, true);
   assertEquals(c.getBigUint64(), 2n ** 63n);
@@ -787,4 +782,39 @@ test("DataWriter: resize allocates max(2*cap, requiredSize) and copies only writ
   assertEquals(view[0], 10);
   assertEquals(view[1], 20);
   assertEquals(view[2], 7);
+});
+
+test("deadline: clears timer on early settle and handles Infinity/non-positive ms", async () => {
+  vi.useFakeTimers();
+  try {
+    const val = await deadline(Promise.resolve(42), 5000);
+    assertEquals(val, 42);
+    assertEquals(vi.getTimerCount(), 0);
+
+    await assertRejects(
+      () => deadline(new Promise(() => undefined), 0),
+      DOMException,
+      "Deadline exceeded",
+    );
+    await assertRejects(
+      () => deadline(new Promise(() => undefined), Number.NaN),
+      RangeError,
+      "NaN",
+    );
+
+    const infVal = await deadline(Promise.resolve("ok"), Infinity);
+    assertEquals(infVal, "ok");
+    assertEquals(vi.getTimerCount(), 0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("DataReader: getUTF8String(0) returns empty string without advancing pos", () => {
+  const reader = new DataReader(new Uint8Array([0x61, 0x62]));
+  assertEquals(reader.getUTF8String(0), "");
+  assertEquals(reader.pos, 0);
+  assertEquals(reader.getUTF8String(2), "ab");
+  assertEquals(reader.getUTF8String(0), "");
+  assertEquals(reader.pos, 2);
 });

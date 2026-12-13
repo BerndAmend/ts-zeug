@@ -24,6 +24,43 @@ export class DeadlineError extends DOMException {
   }
 }
 
+const noop = () => {
+  // no-op
+};
+
+/**
+ * Starts a timer that handles delays exceeding the 32-bit signed millisecond
+ * limit (`0x7fffffff`) by chaining chunks. Positive `Infinity` never fires.
+ * Returns a cancellation function.
+ */
+function startTimer(ms: number, onTimeout: () => void): () => void {
+  if (!Number.isFinite(ms) && ms > 0) return noop;
+  let remaining = Math.max(0, ms);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancelled = false;
+  const arm = () => {
+    const chunk = Math.min(remaining, 0x7fff_ffff);
+    remaining -= chunk;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (cancelled) return;
+      if (remaining > 0) {
+        arm();
+        return;
+      }
+      onTimeout();
+    }, chunk);
+  };
+  arm();
+  return () => {
+    cancelled = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+}
+
 /**
  * Returns a promise that resolves after the given number of milliseconds.
  * @param ms - Delay in milliseconds
@@ -42,41 +79,19 @@ export function delay(
   }
   return new Promise<void>((resolve, reject) => {
     let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let remaining = Math.max(0, ms);
-
-    const cleanup = () => {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      signal?.removeEventListener("abort", onAbort);
-    };
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      cleanup();
+      cancelTimer();
       reject(abortReason(signal));
     };
-    const armTimer = () => {
-      if (!Number.isFinite(remaining)) return;
-      const chunk = Math.min(remaining, 0x7fff_ffff);
-      remaining -= chunk;
-      timer = setTimeout(() => {
-        timer = undefined;
-        if (settled) return;
-        if (remaining > 0) {
-          armTimer();
-          return;
-        }
-        settled = true;
-        signal?.removeEventListener("abort", onAbort);
-        resolve();
-      }, chunk);
-    };
-
+    const cancelTimer = startTimer(ms, () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    });
     signal?.addEventListener("abort", onAbort, { once: true });
-    armTimer();
   });
 }
 
@@ -105,29 +120,39 @@ export function deadline<T>(
     void promise.catch(() => undefined);
     return Promise.reject(new DeadlineError());
   }
-  const timerAbort = new AbortController();
-  const combined = signal
-    ? AbortSignal.any([signal, timerAbort.signal])
-    : timerAbort.signal;
-  const timeout = delay(ms, { signal: combined }).then(
-    () => {
-      throw new DeadlineError();
-    },
-    (error: unknown) => {
-      if (timerAbort.signal.aborted) return undefined as never;
-      throw toError(error);
-    },
-  );
-  return Promise.race([
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      cancelTimer();
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cancelTimer();
+      reject(abortReason(signal));
+    };
+    const cancelTimer = startTimer(ms, () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      reject(new DeadlineError());
+    });
+    signal?.addEventListener("abort", onAbort, { once: true });
     promise.then(
-      (value) => value,
-      (error: unknown) => {
-        throw toError(error);
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
       },
-    ),
-    timeout,
-  ]).finally(() => {
-    timerAbort.abort();
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(toError(error));
+      },
+    );
   });
 }
 
@@ -241,6 +266,9 @@ export function intoUint8Array(buffer: Buffer): Uint8Array {
  */
 export type NanoID = Branded<string, "NanoID">;
 
+const NANOID_ALPHABET =
+  "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-";
+
 /**
  * Generates a cryptographically secure random string ID.
  * Based on the implementation from {@link https://github.com/ai/nanoid}.
@@ -253,20 +281,12 @@ export type NanoID = Branded<string, "NanoID">;
  * ```
  */
 export function nanoid(t = 21): NanoID {
-  return crypto
-    .getRandomValues(new Uint8Array(t))
-    .reduce(
-      (result, value) =>
-        result +
-        ((value &= 63) < 36
-          ? value.toString(36)
-          : value < 62
-          ? (value - 26).toString(36).toUpperCase()
-          : value > 62
-          ? "-"
-          : "_"),
-      "",
-    ) as NanoID;
+  const bytes = crypto.getRandomValues(new Uint8Array(t));
+  let result = "";
+  for (const byte of bytes) {
+    result += NANOID_ALPHABET.charAt(byte & 63);
+  }
+  return result as NanoID;
 }
 
 /**
@@ -307,14 +327,42 @@ export class DataReader {
     byteLength?: number,
     littleEndian = false,
   ) {
-    if (
-      !(buffer instanceof DataReader) &&
-      !ArrayBuffer.isView(buffer) &&
-      !isArrayBuffer(buffer) &&
-      !isSharedArrayBuffer(buffer)
-    ) {
+    let sourceBytes: Uint8Array;
+    let sourceView: DataView | undefined;
+    let baseOffset = 0;
+    let sourceLength: number;
+    let isShared: boolean;
+
+    if (buffer instanceof DataReader) {
+      sourceBytes = buffer.#buffer;
+      sourceView = buffer.#view;
+      baseOffset = buffer.#byteOffset;
+      sourceLength = buffer.byteLength;
+      isShared = buffer.#isSharedBuffer;
+    } else if (buffer instanceof Uint8Array) {
+      sourceBytes = buffer;
+      sourceLength = buffer.byteLength;
+      isShared = isSharedArrayBuffer(buffer.buffer);
+    } else if (ArrayBuffer.isView(buffer)) {
+      sourceBytes = new Uint8Array(
+        buffer.buffer,
+        buffer.byteOffset,
+        buffer.byteLength,
+      );
+      sourceLength = buffer.byteLength;
+      isShared = isSharedArrayBuffer(buffer.buffer);
+    } else if (isArrayBuffer(buffer)) {
+      sourceBytes = new Uint8Array(buffer);
+      sourceLength = buffer.byteLength;
+      isShared = false;
+    } else if (isSharedArrayBuffer(buffer)) {
+      sourceBytes = new Uint8Array(buffer);
+      sourceLength = buffer.byteLength;
+      isShared = true;
+    } else {
       throw new TypeError("DataReader requires a binary buffer");
     }
+
     this.littleEndian = littleEndian;
     byteOffset ??= 0;
 
@@ -323,37 +371,34 @@ export class DataReader {
         "byteOffset and byteLength must be non-negative integers",
       );
     }
-    if (byteOffset > buffer.byteLength) {
+    if (byteOffset > sourceLength) {
       throw new Error(
-        `byteOffset (${byteOffset}) exceeds buffer length (${buffer.byteLength})`,
+        `byteOffset (${byteOffset}) exceeds buffer length (${sourceLength})`,
       );
     }
-    byteLength ??= buffer.byteLength - byteOffset;
+    byteLength ??= sourceLength - byteOffset;
     if (!Number.isInteger(byteLength) || byteLength < 0) {
       throw new Error(
         "byteOffset and byteLength must be non-negative integers",
       );
     }
-    if (byteOffset + byteLength > buffer.byteLength) {
+    if (byteOffset + byteLength > sourceLength) {
       throw new Error(
-        `byteOffset (${byteOffset}) + byteLength (${byteLength}) exceeds buffer length (${buffer.byteLength})`,
+        `byteOffset (${byteOffset}) + byteLength (${byteLength}) exceeds buffer length (${sourceLength})`,
       );
     }
-    if (buffer instanceof DataReader) {
-      this.#buffer = buffer.#buffer;
-      this.#byteOffset = byteOffset + buffer.#byteOffset;
-      this.byteLength = byteLength;
-      this.#view = buffer.#view;
-    } else {
-      this.#buffer = intoUint8Array(buffer);
-      this.#byteOffset = byteOffset;
-      this.byteLength = byteLength;
-      this.#view = new DataView(
-        this.#buffer.buffer,
-        this.#buffer.byteOffset,
-        this.#buffer.byteLength,
+
+    this.#buffer = sourceBytes;
+    this.#view =
+      sourceView ??
+      new DataView(
+        sourceBytes.buffer,
+        sourceBytes.byteOffset,
+        sourceBytes.byteLength,
       );
-    }
+    this.#byteOffset = baseOffset + byteOffset;
+    this.byteLength = byteLength;
+    this.#isSharedBuffer = isShared;
   }
 
   /** Returns the number of bytes remaining to be read. */
@@ -385,42 +430,42 @@ export class DataReader {
 
   /** Reads an unsigned 8-bit integer and advances the position. */
   getUint8(): number {
-    return this.#view.getUint8(this.#getReadPosition(1));
+    return this.#view.getUint8(this.#advance(1));
   }
 
   /** Reads a signed 8-bit integer and advances the position. */
   getInt8(): number {
-    return this.#view.getInt8(this.#getReadPosition(1));
+    return this.#view.getInt8(this.#advance(1));
   }
 
   /** Reads an unsigned 16-bit integer (big-endian by default) and advances the position. */
   getUint16(): number {
-    return this.#view.getUint16(this.#getReadPosition(2), this.littleEndian);
+    return this.#view.getUint16(this.#advance(2), this.littleEndian);
   }
 
   /** Reads a signed 16-bit integer (big-endian by default) and advances the position. */
   getInt16(): number {
-    return this.#view.getInt16(this.#getReadPosition(2), this.littleEndian);
+    return this.#view.getInt16(this.#advance(2), this.littleEndian);
   }
 
   /** Reads an unsigned 32-bit integer (big-endian by default) and advances the position. */
   getUint32(): number {
-    return this.#view.getUint32(this.#getReadPosition(4), this.littleEndian);
+    return this.#view.getUint32(this.#advance(4), this.littleEndian);
   }
 
   /** Reads a signed 32-bit integer (big-endian by default) and advances the position. */
   getInt32(): number {
-    return this.#view.getInt32(this.#getReadPosition(4), this.littleEndian);
+    return this.#view.getInt32(this.#advance(4), this.littleEndian);
   }
 
   /** Reads a 32-bit IEEE 754 floating point (big-endian by default) and advances the position. */
   getFloat32(): number {
-    return this.#view.getFloat32(this.#getReadPosition(4), this.littleEndian);
+    return this.#view.getFloat32(this.#advance(4), this.littleEndian);
   }
 
   /** Reads a 64-bit IEEE 754 floating point (big-endian by default) and advances the position. */
   getFloat64(): number {
-    return this.#view.getFloat64(this.#getReadPosition(8), this.littleEndian);
+    return this.#view.getFloat64(this.#advance(8), this.littleEndian);
   }
 
   /**
@@ -431,7 +476,7 @@ export class DataReader {
     if (this.littleEndian) {
       return Number(this.getBigUint64());
     }
-    const pos = this.#getReadPosition(8);
+    const pos = this.#advance(8);
     const high = this.#view.getUint32(pos);
     const low = this.#view.getUint32(pos + 4);
     return high * 0x1_0000_0000 + low;
@@ -445,7 +490,7 @@ export class DataReader {
     if (this.littleEndian) {
       return Number(this.getBigInt64());
     }
-    const pos = this.#getReadPosition(8);
+    const pos = this.#advance(8);
     const high = this.#view.getInt32(pos);
     const low = this.#view.getUint32(pos + 4);
     return high * 0x1_0000_0000 + low;
@@ -453,12 +498,12 @@ export class DataReader {
 
   /** Reads an unsigned 64-bit integer as a BigInt (full precision). */
   getBigUint64(): bigint {
-    return this.#view.getBigUint64(this.#getReadPosition(8), this.littleEndian);
+    return this.#view.getBigUint64(this.#advance(8), this.littleEndian);
   }
 
   /** Reads a signed 64-bit integer as a BigInt (full precision). */
   getBigInt64(): bigint {
-    return this.#view.getBigInt64(this.#getReadPosition(8), this.littleEndian);
+    return this.#view.getBigInt64(this.#advance(8), this.littleEndian);
   }
 
   /**
@@ -470,7 +515,7 @@ export class DataReader {
     if (this.littleEndian) {
       return this.getBigUint64();
     }
-    const pos = this.#getReadPosition(8);
+    const pos = this.#advance(8);
     const high = this.#view.getUint32(pos);
     // Checks if the value is a safe integer (<= 2 ** 53 - 1)
     // MAX_SAFE_INTEGER (2^53 - 1) has high 0x1FFFFF, which is < 0x200_000.
@@ -479,8 +524,7 @@ export class DataReader {
       const low = this.#view.getUint32(pos + 4);
       return high * 0x1_0000_0000 + low;
     }
-    this.#pos -= 8;
-    return this.getBigUint64();
+    return this.#view.getBigUint64(pos);
   }
 
   /**
@@ -492,7 +536,7 @@ export class DataReader {
     if (this.littleEndian) {
       return this.getBigInt64();
     }
-    const pos = this.#getReadPosition(8);
+    const pos = this.#advance(8);
     const high = this.#view.getInt32(pos);
     // Checks if the value is a safe integer
     // MAX_SAFE_INTEGER (high 0x1FFFFF) is < 0x200_000.
@@ -509,8 +553,7 @@ export class DataReader {
         return high * 0x1_0000_0000 + low;
       }
     }
-    this.#pos -= 8;
-    return this.getBigInt64();
+    return this.#view.getBigInt64(pos);
   }
 
   /**
@@ -530,9 +573,10 @@ export class DataReader {
    * @throws If the bytes are not valid UTF-8
    */
   getUTF8String(byteLength: number): string {
+    if (byteLength === 0) return "";
     const arr = this.getUint8Array(byteLength);
     try {
-      const input = isSharedArrayBuffer(arr.buffer) ? arr.slice() : arr;
+      const input = this.#isSharedBuffer ? arr.slice() : arr;
       return DataReader.textDecoder.decode(input);
     } catch (e) {
       this.#pos -= byteLength;
@@ -571,10 +615,7 @@ export class DataReader {
     this.#pos = value;
   }
 
-  #getReadPosition(byteLength: number): number {
-    if (!Number.isInteger(byteLength) || byteLength < 0) {
-      throw new RangeError("Read length must be a non-negative integer");
-    }
+  #advance(byteLength: number): number {
     if (this.#pos + byteLength > this.byteLength) {
       throw new IncompleteDataError(
         `length (${byteLength}) exceeds the remaining size of the buffer (${
@@ -587,12 +628,20 @@ export class DataReader {
     return this.#byteOffset + pos;
   }
 
+  #getReadPosition(byteLength: number): number {
+    if (!Number.isInteger(byteLength) || byteLength < 0) {
+      throw new RangeError("Read length must be a non-negative integer");
+    }
+    return this.#advance(byteLength);
+  }
+
   #pos = 0;
   /** If true, multi-byte values are read in little-endian byte order (default: false, big-endian). */
   littleEndian: boolean;
   /** The total length of the readable buffer in bytes. */
   readonly byteLength: number;
   #byteOffset: number;
+  #isSharedBuffer: boolean;
   /**
    * If a DataReader is created from another DataReader, this will be the original buffer.
    * If a DataReader is created from a Uint8Array, this will be the same input Uint8Array.
@@ -675,6 +724,9 @@ export class DataWriter {
    * @param end - End offset (default: current position)
    */
   getCopy(begin?: number, end?: number): Uint8Array {
+    if (begin === undefined && end === undefined) {
+      return this.bytes.slice(0, this.pos);
+    }
     return this.bytes.subarray(0, this.pos).slice(begin, end);
   }
 
@@ -689,7 +741,7 @@ export class DataWriter {
     }
     const requiredSize = this.pos + appendLength;
 
-    if (this.view.byteLength < requiredSize) {
+    if (this.bytes.byteLength < requiredSize) {
       this.#resizeBuffer(Math.max(this.bytes.byteLength * 2, requiredSize));
     }
   }
@@ -717,7 +769,7 @@ export class DataWriter {
   addInt8(value: number) {
     this.ensureBufferSize(1);
     this.view.setInt8(this.pos, value);
-    this.pos++;
+    this.pos += 1;
   }
 
   /** Writes an unsigned 16-bit integer (big-endian by default). */
@@ -772,18 +824,19 @@ export class DataWriter {
         `addUint64 expects a non-negative safe integer, got ${value}; use addBigUint64 for larger values`,
       );
     }
-    if (this.littleEndian) {
-      this.addBigUint64(BigInt(value));
-      return;
-    }
     this.ensureBufferSize(8);
     if (this.pos < 0 || this.pos + 8 > this.view.byteLength) {
       throw new RangeError("Offset is outside the bounds of the DataView");
     }
     const high = Math.floor(value / 0x1_0000_0000);
     const low = value | 0;
-    this.view.setUint32(this.pos, high);
-    this.view.setUint32(this.pos + 4, low);
+    if (this.littleEndian) {
+      this.view.setUint32(this.pos, low, true);
+      this.view.setUint32(this.pos + 4, high, true);
+    } else {
+      this.view.setUint32(this.pos, high);
+      this.view.setUint32(this.pos + 4, low);
+    }
     this.pos += 8;
   }
 
@@ -797,18 +850,19 @@ export class DataWriter {
         `addInt64 expects a safe integer, got ${value}; use addBigInt64 for larger values`,
       );
     }
-    if (this.littleEndian) {
-      this.addBigInt64(BigInt(value));
-      return;
-    }
     this.ensureBufferSize(8);
     if (this.pos < 0 || this.pos + 8 > this.view.byteLength) {
       throw new RangeError("Offset is outside the bounds of the DataView");
     }
     const high = Math.floor(value / 0x1_0000_0000);
     const low = value | 0;
-    this.view.setInt32(this.pos, high);
-    this.view.setUint32(this.pos + 4, low);
+    if (this.littleEndian) {
+      this.view.setUint32(this.pos, low, true);
+      this.view.setInt32(this.pos + 4, high, true);
+    } else {
+      this.view.setInt32(this.pos, high);
+      this.view.setUint32(this.pos + 4, low);
+    }
     this.pos += 8;
   }
 

@@ -314,35 +314,27 @@ export class WebSocketSink {
     }
     return new Promise<void>((resolve, reject) => {
       let settled = false;
-      const cleanup = () => {
+      const settle = (error?: Error) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         this.#ws.removeEventListener("close", onClose);
         this.#ws.removeEventListener("error", onError);
+        if (error === undefined) resolve();
+        else reject(error);
       };
       const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(abortReason(signal));
+        settle(abortReason(signal));
       };
       const onClose = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error("The connection was closed!"));
+        settle(new Error("The connection was closed!"));
       };
       const onError = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error("The WebSocket errored!"));
+        settle(new Error("The WebSocket errored!"));
       };
       const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve();
+        settle();
       }, 10);
       signal?.addEventListener("abort", onAbort, { once: true });
       this.#ws.addEventListener("close", onClose, { once: true });
@@ -350,13 +342,24 @@ export class WebSocketSink {
     });
   }
 
+  async #waitForBufferDrain(maxBufferedAmount: number): Promise<void> {
+    while (
+      this.#ws.readyState === WebSocket.OPEN &&
+      this.#ws.bufferedAmount > maxBufferedAmount
+    ) {
+      await this.#waitTick();
+    }
+    if (this.#writeSignal?.aborted) throw abortReason(this.#writeSignal);
+  }
+
   start(controller: WritableStreamDefaultController): Promise<void> {
     this.#writeSignal = controller.signal;
+    const signal = this.#signal;
 
-    if (this.#signal?.aborted) {
+    if (signal?.aborted) {
       this.#closing = true;
       safeClose(this.#ws);
-      return Promise.reject(abortReason(this.#signal));
+      return Promise.reject(abortReason(signal));
     }
 
     if (
@@ -377,10 +380,19 @@ export class WebSocketSink {
         this.#ws.removeEventListener("open", onOpen);
         this.#ws.removeEventListener("error", onError);
         this.#ws.removeEventListener("close", onClose);
-        this.#signal?.removeEventListener("abort", onSignalAbort);
+        signal?.removeEventListener("abort", onSignalAbort);
         controller.signal.removeEventListener("abort", onControllerAbort);
       };
-
+      const fail = (error: Error, closeSocket = false) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (closeSocket) {
+          this.#closing = true;
+          safeClose(this.#ws);
+        }
+        reject(error);
+      };
       const onOpen = () => {
         if (settled) return;
         settled = true;
@@ -389,33 +401,19 @@ export class WebSocketSink {
         resolve();
       };
       const onError = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error("The WebSocket errored!"));
+        fail(new Error("The WebSocket errored!"));
       };
       const onClose = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error("The connection was closed!"));
-      };
-      const abortOpening = (signal: AbortSignal) => {
-        if (settled) return;
-        settled = true;
-        this.#closing = true;
-        cleanup();
-        safeClose(this.#ws);
-        reject(abortReason(signal));
+        fail(new Error("The connection was closed!"));
       };
       const onSignalAbort = () => {
-        if (this.#signal) abortOpening(this.#signal);
+        fail(abortReason(signal), true);
       };
       const onControllerAbort = () => {
-        abortOpening(controller.signal);
+        fail(abortReason(controller.signal), true);
       };
 
-      this.#signal?.addEventListener("abort", onSignalAbort, { once: true });
+      signal?.addEventListener("abort", onSignalAbort, { once: true });
       controller.signal.addEventListener("abort", onControllerAbort, {
         once: true,
       });
@@ -426,14 +424,7 @@ export class WebSocketSink {
   }
 
   async write(chunk: Parameters<WebSocket["send"]>[0]) {
-    while (
-      this.#ws.readyState === WebSocket.OPEN &&
-      this.#ws.bufferedAmount > 1024 * 1024
-    ) {
-      if (this.#writeSignal?.aborted) throw abortReason(this.#writeSignal);
-      await this.#waitTick();
-    }
-    if (this.#writeSignal?.aborted) throw abortReason(this.#writeSignal);
+    await this.#waitForBufferDrain(1024 * 1024);
     if (this.#ws.readyState !== WebSocket.OPEN) {
       throw new Error("The WebSocket is not open");
     }
@@ -441,28 +432,10 @@ export class WebSocketSink {
   }
 
   async close(): Promise<void> {
-    while (
-      this.#ws.readyState === WebSocket.OPEN &&
-      this.#ws.bufferedAmount > 0
-    ) {
-      if (this.#writeSignal?.aborted) throw abortReason(this.#writeSignal);
-      await this.#waitTick();
-    }
-    if (this.#writeSignal?.aborted) throw abortReason(this.#writeSignal);
-    return this.#closeWS(1000);
-  }
-
-  abort(_reason?: unknown): Promise<void> {
+    await this.#waitForBufferDrain(0);
     this.#closing = true;
     this.#cleanup?.();
-    safeClose(this.#ws, 4000);
-    return Promise.resolve();
-  }
-
-  #closeWS(code: number): Promise<void> {
-    this.#closing = true;
-    this.#cleanup?.();
-    if (this.#ws.readyState === WebSocket.CLOSED) return Promise.resolve();
+    if (this.#ws.readyState === WebSocket.CLOSED) return;
     return new Promise((resolve, reject) => {
       const onClose = (e: CloseEvent) => {
         if (e.wasClean) {
@@ -473,11 +446,18 @@ export class WebSocketSink {
       };
       this.#ws.addEventListener("close", onClose, { once: true });
       try {
-        this.#ws.close(code);
+        this.#ws.close(1000);
       } catch (e: unknown) {
         this.#ws.removeEventListener("close", onClose);
         reject(toError(e));
       }
     });
+  }
+
+  abort(_reason?: unknown): Promise<void> {
+    this.#closing = true;
+    this.#cleanup?.();
+    safeClose(this.#ws, 4000);
+    return Promise.resolve();
   }
 }

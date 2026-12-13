@@ -28,49 +28,49 @@ const arrayBufferByteLengthDesc = Object.getOwnPropertyDescriptor(
   "byteLength",
 );
 
-const sharedArrayBufferByteLengthDesc = typeof SharedArrayBuffer !== "undefined"
-  ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")
-  : undefined;
+const sharedArrayBufferByteLengthDesc =
+  typeof SharedArrayBuffer !== "undefined"
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")
+    : undefined;
 
-/** Cross-realm, unspoofable ArrayBuffer check. */
-export function isArrayBuffer(value: unknown): value is ArrayBuffer {
-  if (value instanceof ArrayBuffer) return true;
+function hasBrandGetter(
+  desc: PropertyDescriptor | undefined,
+  value: unknown,
+): boolean {
   if (
-    arrayBufferByteLengthDesc?.get === undefined ||
+    desc?.get === undefined ||
     typeof value !== "object" ||
-    value === null
+    value === null ||
+    ArrayBuffer.isView(value)
   ) {
     return false;
   }
   try {
-    arrayBufferByteLengthDesc.get.call(value);
+    desc.get.call(value);
     return true;
   } catch {
     return false;
   }
 }
 
+/** Cross-realm, unspoofable ArrayBuffer check. */
+export function isArrayBuffer(value: unknown): value is ArrayBuffer {
+  if (value instanceof ArrayBuffer) return true;
+  if (
+    sharedArrayBufferByteLengthDesc !== undefined &&
+    value instanceof SharedArrayBuffer
+  ) {
+    return false;
+  }
+  return hasBrandGetter(arrayBufferByteLengthDesc, value);
+}
+
 /** Cross-realm, unspoofable SharedArrayBuffer check. */
 export function isSharedArrayBuffer(
   value: unknown,
 ): value is SharedArrayBuffer {
-  if (
-    typeof SharedArrayBuffer !== "undefined" &&
-    value instanceof SharedArrayBuffer
-  ) {
-    return true;
-  }
-  if (
-    sharedArrayBufferByteLengthDesc?.get === undefined ||
-    typeof value !== "object" ||
-    value === null
-  ) {
-    return false;
-  }
-  try {
-    sharedArrayBufferByteLengthDesc.get.call(value);
-    return true;
-  } catch {
-    return false;
-  }
+  if (sharedArrayBufferByteLengthDesc === undefined) return false;
+  if (value instanceof SharedArrayBuffer) return true;
+  if (value instanceof ArrayBuffer) return false;
+  return hasBrandGetter(sharedArrayBufferByteLengthDesc, value);
 }

@@ -9,7 +9,7 @@
 
 // Type-only imports are erased at runtime, so importing this module never
 // pulls in the Node.js built-ins (important for browser bundles).
-import type { Socket } from "node:net";
+import type { NetConnectOpts, Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { abortReason, toError } from "./internal.ts";
 
@@ -38,15 +38,14 @@ function waitForConnection(
   event: "connect" | "secureConnect",
   signal?: AbortSignal,
 ): Promise<NodeLowLevelConnection> {
-  const { promise, resolve, reject } = Promise.withResolvers<
-    NodeLowLevelConnection
-  >();
+  const { promise, resolve, reject } =
+    Promise.withResolvers<NodeLowLevelConnection>();
   let settled = false;
 
   const cleanup = () => {
     signal?.removeEventListener("abort", onAbort);
     socket.off(event, succeed);
-    socket.off("error", onError);
+    socket.off("error", fail);
     socket.off("close", onClose);
   };
   const succeed = () => {
@@ -70,32 +69,21 @@ function waitForConnection(
     reject(toError(error));
   };
   const onAbort = () => {
-    if (signal !== undefined) fail(abortReason(signal));
-  };
-  const onError = (error: Error) => {
-    fail(error);
+    fail(abortReason(signal));
   };
   const onClose = () => {
     fail(new Error("Connection closed before it was established"));
   };
 
   socket.once(event, succeed);
-  socket.once("error", onError);
+  socket.once("error", fail);
   socket.once("close", onClose);
   signal?.addEventListener("abort", onAbort, { once: true });
   return promise;
 }
 
-/**
- * Establishes a TCP connection using Node.js/Bun's net module.
- * @param hostname - The destination hostname (without IPv6 brackets)
- * @param port - The destination port
- * @param signal - Optional abort signal that destroys the socket
- * @returns A promise resolving to a WebStream-wrapped socket
- */
-export async function connectTcp(
-  hostname: string,
-  port: number,
+async function connectNet(
+  options: NetConnectOpts,
   signal?: AbortSignal,
 ): Promise<NodeLowLevelConnection> {
   if (signal?.aborted) {
@@ -105,8 +93,23 @@ export async function connectTcp(
   if (signal?.aborted) {
     throw abortReason(signal);
   }
-  const socket = net.connect({ host: hostname, port });
+  const socket = net.connect(options);
   return waitForConnection(socket, "connect", signal);
+}
+
+/**
+ * Establishes a TCP connection using Node.js/Bun's net module.
+ * @param hostname - The destination hostname (without IPv6 brackets)
+ * @param port - The destination port
+ * @param signal - Optional abort signal that destroys the socket
+ * @returns A promise resolving to a WebStream-wrapped socket
+ */
+export function connectTcp(
+  hostname: string,
+  port: number,
+  signal?: AbortSignal,
+): Promise<NodeLowLevelConnection> {
+  return connectNet({ host: hostname, port }, signal);
 }
 
 /**
@@ -146,19 +149,11 @@ export async function connectTls(
  * @param signal - Optional abort signal that destroys the socket
  * @returns A promise resolving to a WebStream-wrapped socket
  */
-export async function connectUnix(
+export function connectUnix(
   path: string,
   signal?: AbortSignal,
 ): Promise<NodeLowLevelConnection> {
-  if (signal?.aborted) {
-    throw abortReason(signal);
-  }
-  const { default: net } = await import("node:net");
-  if (signal?.aborted) {
-    throw abortReason(signal);
-  }
-  const socket = net.connect({ path });
-  return waitForConnection(socket, "connect", signal);
+  return connectNet({ path }, signal);
 }
 
 /**
@@ -213,16 +208,13 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
           socket.pause();
         }
       };
-      const onEnd = () => {
-        closeReadable(controller);
-      };
       // A locally destroyed socket emits `close` without `end`/`error`.
       const onClose = () => {
         closeReadable(controller);
       };
       cleanupReadable = () => {
         socket.off("data", onData);
-        socket.off("end", onEnd);
+        socket.off("end", onClose);
         socket.off("close", onClose);
         socket.off("error", onError);
       };
@@ -239,7 +231,7 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
 
       socket.on("error", onError);
       socket.on("data", onData);
-      socket.on("end", onEnd);
+      socket.on("end", onClose);
       socket.on("close", onClose);
     },
     pull() {
@@ -315,14 +307,11 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
         const done = (error?: Error) => {
           if (settled) return;
           settled = true;
-          socket.off("error", onError);
+          socket.off("error", done);
           socket.off("finish", onFinish);
           socket.off("close", onClose);
           if (error === undefined) resolve();
           else reject(error);
-        };
-        const onError = (error: Error) => {
-          done(error);
         };
         const onFinish = () => {
           done();
@@ -332,13 +321,13 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
         const onClose = () => {
           done(new Error("The socket closed before finishing"));
         };
-        socket.once("error", onError);
+        socket.once("error", done);
         socket.once("finish", onFinish);
         socket.once("close", onClose);
         try {
           socket.end();
         } catch (e: unknown) {
-          done(Error.isError(e) ? e : new Error(String(e)));
+          done(toError(e));
         }
       });
     },

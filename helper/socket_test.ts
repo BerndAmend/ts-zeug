@@ -112,18 +112,16 @@ test("connectTls: connection refused rejects", async () => {
 
 test("connectTls: sets SNI servername for hostnames and omits it for IP literals", async () => {
   const seenOptions: tls.ConnectionOptions[] = [];
-  const spy = vi.spyOn(tls, "connect").mockImplementation(
-    ((
-      options: tls.ConnectionOptions,
-    ) => {
-      seenOptions.push(options);
-      const fake = new FakeSocket();
-      queueMicrotask(() => {
-        fake.emit("secureConnect");
-      });
-      return fake.asTlsSocket();
-    }) as unknown as typeof tls.connect,
-  );
+  const spy = vi.spyOn(tls, "connect").mockImplementation(((
+    options: tls.ConnectionOptions,
+  ) => {
+    seenOptions.push(options);
+    const fake = new FakeSocket();
+    queueMicrotask(() => {
+      fake.emit("secureConnect");
+    });
+    return fake.asTlsSocket();
+  }) as unknown as typeof tls.connect);
 
   try {
     const connHost = await connectTls("broker.example.com", 8883);
