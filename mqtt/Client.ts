@@ -45,7 +45,7 @@ import {
 import { PublishDeserializeOptions } from "./deserialize.ts";
 
 import { DeserializeStream } from "./DeserializeStream.ts";
-import { TopicAliasMapper } from "./TopicAliasMapper.ts";
+import { type AliasPreview, TopicAliasMapper } from "./TopicAliasMapper.ts";
 import {
   ClientSource,
   type CustomPackets,
@@ -132,8 +132,8 @@ export function printPacket(
   msg:
     | { done: false; value: AllPacket | CustomPackets }
     | {
-      done: true;
-    },
+        done: true;
+      },
 ) {
   if (msg.done) {
     console.log("Done");
@@ -268,7 +268,10 @@ export async function connectLowLevel(
 const MAX_WRITE_BATCH_BYTES = 256 * 1024;
 const MAX_QUEUED_BYTES = 16 * 1024 * 1024;
 
-type WriteBatch = PromiseWithResolvers<undefined> & {
+type WriteBatch = {
+  promise: Promise<undefined>;
+  resolve: (value: undefined) => void;
+  reject: (reason?: unknown) => void;
   packets: Uint8Array[];
   byteLength: number;
 };
@@ -280,6 +283,7 @@ class PacketWriter {
   #failure?: Error;
   #finalWrite?: Promise<void>;
   #closing?: Promise<void>;
+  #lastWriteTime = performance.now();
 
   constructor(
     private readonly transport: WritableStreamDefaultWriter,
@@ -292,6 +296,10 @@ class PacketWriter {
       this.#finalWrite === undefined &&
       this.#closing === undefined
     );
+  }
+
+  get lastWriteTime(): number {
+    return this.#lastWriteTime;
   }
 
   /** Queues the final packet after existing writes and seals the queue. */
@@ -327,8 +335,8 @@ class PacketWriter {
     if (this.#finalWrite || this.#closing) {
       return Promise.reject(new Error("The MQTT transport is closing"));
     }
-    const queuedBytes = (this.#active?.byteLength ?? 0) +
-      (this.#pending?.byteLength ?? 0);
+    const queuedBytes =
+      (this.#active?.byteLength ?? 0) + (this.#pending?.byteLength ?? 0);
     if (
       !bypassQueueLimit &&
       queuedBytes + bytes.byteLength > MAX_QUEUED_BYTES
@@ -339,10 +347,18 @@ class PacketWriter {
     }
     let batch = this.#pending;
     if (!batch) {
+      let resolve!: (value: undefined) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<undefined>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
       batch = {
-        ...Promise.withResolvers<undefined>(),
-        packets: [],
-        byteLength: 0,
+        promise,
+        resolve,
+        reject,
+        packets: [bytes],
+        byteLength: bytes.byteLength,
       };
       this.#pending = batch;
       if (!this.#active) {
@@ -350,6 +366,7 @@ class PacketWriter {
           void this.#flush();
         });
       }
+      return promise;
     }
     batch.packets.push(bytes);
     batch.byteLength += bytes.byteLength;
@@ -371,24 +388,25 @@ class PacketWriter {
       this.#pending = undefined;
       this.#active = batch;
       try {
-        if (
-          batch.packets.length === 1 ||
-          batch.byteLength <= MAX_WRITE_BATCH_BYTES
-        ) {
-          await this.#writeChunk(batch.packets, batch.byteLength);
+        const packets = batch.packets;
+        if (packets.length === 1 || batch.byteLength <= MAX_WRITE_BATCH_BYTES) {
+          await this.#writeChunk(packets, 0, packets.length, batch.byteLength);
         } else {
-          let packets: Uint8Array[] = [];
+          let start = 0;
           let size = 0;
-          for (const packet of batch.packets) {
+          for (let i = 0; i < packets.length; i++) {
+            const packet = packets[i];
+            if (!packet) continue;
             if (size > 0 && size + packet.byteLength > MAX_WRITE_BATCH_BYTES) {
-              await this.#writeChunk(packets, size);
-              packets = [];
+              await this.#writeChunk(packets, start, i, size);
+              start = i;
               size = 0;
             }
-            packets.push(packet);
             size += packet.byteLength;
           }
-          await this.#writeChunk(packets, size);
+          if (start < packets.length) {
+            await this.#writeChunk(packets, start, packets.length, size);
+          }
         }
         batch.resolve(undefined);
       } catch (error: unknown) {
@@ -403,15 +421,26 @@ class PacketWriter {
     }
   }
 
-  #writeChunk(packets: Uint8Array[], size: number): Promise<void> {
+  #writeChunk(
+    packets: Uint8Array[],
+    start: number,
+    end: number,
+    size: number,
+  ): Promise<void> {
     if (this.#failure) throw this.#failure;
-    const first = packets[0];
-    if (!first) return Promise.resolve();
-    if (packets.length === 1) return this.transport.write(first);
+    const count = end - start;
+    if (count <= 0) return Promise.resolve();
+    this.#lastWriteTime = performance.now();
+    if (count === 1) {
+      const first = packets[start];
+      return first ? this.transport.write(first) : Promise.resolve();
+    }
 
     const combined = new Uint8Array(size);
     let offset = 0;
-    for (const packet of packets) {
+    for (let i = start; i < end; i++) {
+      const packet = packets[i];
+      if (!packet) continue;
       combined.set(packet, offset);
       offset += packet.byteLength;
     }
@@ -426,34 +455,28 @@ export type ClientConnectPacket = Omit<ConnectPacket, "type" | "will"> & {
   will?: QoS0<NonNullable<ConnectPacket["will"]>>;
 };
 
-type ClientPublishProperties =
-  & Omit<
-    NonNullable<PublishPacket["properties"]>,
-    "subscription_identifier"
-  >
-  & { subscription_identifier?: never };
+type ClientPublishProperties = Omit<
+  NonNullable<PublishPacket["properties"]>,
+  "subscription_identifier"
+> & { subscription_identifier?: never };
 
 /** PUBLISH settings for the QoS 0 client. */
-export type ClientPublishPacket =
-  & QoS0<
-    Omit<
-      MakeSerializePacketType<PublishPacket>,
-      "packet_identifier" | "dup" | "properties"
-    >
+export type ClientPublishPacket = QoS0<
+  Omit<
+    MakeSerializePacketType<PublishPacket>,
+    "packet_identifier" | "dup" | "properties"
   >
-  & {
-    packet_identifier?: never;
-    dup?: false;
-    properties?: ClientPublishProperties;
-  };
+> & {
+  packet_identifier?: never;
+  dup?: false;
+  properties?: ClientPublishProperties;
+};
 
 /** SUBSCRIBE settings for the QoS 0 client. */
-export type ClientSubscribePacket =
-  & Omit<
-    SubscribePacket,
-    "type" | "packet_identifier" | "subscriptions"
-  >
-  & { subscriptions: QoS0<SubscribePacket["subscriptions"][number]>[] };
+export type ClientSubscribePacket = Omit<
+  SubscribePacket,
+  "type" | "packet_identifier" | "subscriptions"
+> & { subscriptions: QoS0<SubscribePacket["subscriptions"][number]>[] };
 
 // MQTT 5.0 Table 3-13: Reason codes permitted in a client-sent DISCONNECT.
 const CLIENT_DISCONNECT_REASON_CODES = new Set<DisconnectReasonCode>([
@@ -508,6 +531,13 @@ type NegotiatedConnectParams = {
   maximumPacketSize?: number;
 };
 
+type PendingReply = {
+  expected: ControlPacketType.SubAck | ControlPacketType.UnsubAck;
+  count: number;
+  resolve: (packet: AllPacket) => void;
+  reject: (error: Error) => void;
+};
+
 function assertQoS0(qos?: QoS): void {
   if (qos !== undefined && qos !== QoS.At_most_once_delivery) {
     throw new Error("The MQTT client only supports QoS 0");
@@ -533,16 +563,11 @@ export class Client implements AsyncDisposable {
   #source = new ClientSource();
   #readable = new ReadableStream<AllPacket | CustomPackets>(this.#source);
   #outgoingAliases = new TopicAliasMapper();
-  #incomingAliasToTopic = new Map<number, Topic>();
+  #publishOverride: AliasPreview = { topic_alias: 0 };
+  #incomingAliasToTopic: (Topic | undefined)[] = [];
   #nextPacketIdentifier = 1;
   #freePacketIdentifiers: PacketIdentifier[] = [];
-  #pendingReplies = new Map<
-    number,
-    PromiseWithResolvers<AllPacket> & {
-      expected: ControlPacketType.SubAck | ControlPacketType.UnsubAck;
-      count: number;
-    }
-  >();
+  #pendingReplies = new Map<number, PendingReply>();
 
   #enqueue(packet: AllPacket | CustomPackets): void {
     if (this.#closing !== undefined) return;
@@ -573,29 +598,60 @@ export class Client implements AsyncDisposable {
     this.#nextPacketIdentifier = 1;
   }
 
-  async #request<T extends SubAckPacket | UnsubAckPacket>(
+  #request<T extends SubAckPacket | UnsubAckPacket>(
     expected: T["type"],
     count: number,
     write: (id: PacketIdentifier) => Promise<void>,
   ): Promise<T> {
     const id = this.#allocatePacketIdentifier();
-    const pending = {
-      ...Promise.withResolvers<AllPacket>(),
-      expected,
-      count,
-    };
-    // The corresponding write might fail before pending.promise is awaited.
-    void pending.promise.catch(() => undefined);
-    this.#pendingReplies.set(id, pending);
-    try {
-      const [, reply] = await Promise.all([write(id), pending.promise]);
-      return reply as T;
-    } finally {
-      if (this.#pendingReplies.get(id) === pending) {
-        this.#pendingReplies.delete(id);
-        this.#freePacketIdentifiers.push(id);
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      let writeDone = false;
+      let reply: AllPacket | undefined;
+      const cleanup = () => {
+        if (this.#pendingReplies.get(id) === pending) {
+          this.#pendingReplies.delete(id);
+          this.#freePacketIdentifiers.push(id);
+        }
+      };
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(wrapError(error, "The MQTT request failed"));
+      };
+      const pending: PendingReply = {
+        expected,
+        count,
+        resolve: (packet) => {
+          if (settled) return;
+          reply = packet;
+          if (writeDone) {
+            settled = true;
+            cleanup();
+            resolve(packet as T);
+          }
+        },
+        reject: fail,
+      };
+      this.#pendingReplies.set(id, pending);
+      let writePromise: Promise<void>;
+      try {
+        writePromise = write(id);
+      } catch (error: unknown) {
+        fail(error);
+        return;
       }
-    }
+      writePromise.then(() => {
+        if (settled) return;
+        writeDone = true;
+        if (reply !== undefined) {
+          settled = true;
+          cleanup();
+          resolve(reply as T);
+        }
+      }, fail);
+    });
   }
 
   /**
@@ -687,8 +743,8 @@ export class Client implements AsyncDisposable {
   #validateClientDisconnectPacket(
     packet: MakeSerializePacketType<DisconnectPacket>,
   ): void {
-    const reason = packet.reason_code ??
-      DisconnectReasonCode.Normal_disconnection;
+    const reason =
+      packet.reason_code ?? DisconnectReasonCode.Normal_disconnection;
     if (!CLIENT_DISCONNECT_REASON_CODES.has(reason)) {
       throw new Error(
         `Disconnect reason code ${reason} is not permitted for a client`,
@@ -700,7 +756,8 @@ export class Client implements AsyncDisposable {
       );
     }
     const disconnectExpiry = packet.properties?.session_expiry_interval;
-    const connectExpiry = this.#negotiatedConnect?.sessionExpiryInterval ??
+    const connectExpiry =
+      this.#negotiatedConnect?.sessionExpiryInterval ??
       this.#connectPacket.properties?.session_expiry_interval ??
       0;
     if (
@@ -745,7 +802,8 @@ export class Client implements AsyncDisposable {
   ): Promise<void> {
     this.#source.enqueue({ type: CustomPacketType.CloseLocally });
     const writer = this.#writable;
-    const shouldCloseGracefully = writer !== undefined &&
+    const shouldCloseGracefully =
+      writer !== undefined &&
       this.#connectAck !== undefined &&
       serializedDisconnect !== undefined;
     if (shouldCloseGracefully) {
@@ -808,7 +866,8 @@ export class Client implements AsyncDisposable {
       let negotiated: NegotiatedConnectParams;
       try {
         parsedAddress = parseAddress(this.address);
-        const connectTimeout = this.properties?.connectTimeout ??
+        const connectTimeout =
+          this.properties?.connectTimeout ??
           DefaultClientProperties.connectTimeout;
         if (!Number.isFinite(connectTimeout) || connectTimeout < 0) {
           throw new RangeError(
@@ -823,16 +882,16 @@ export class Client implements AsyncDisposable {
           this.#writer,
         );
         negotiated = {
-          authenticationMethod: this.#connectPacket.properties
-            ?.authentication_method,
+          authenticationMethod:
+            this.#connectPacket.properties?.authentication_method,
           topicAliasMaximum:
             this.#connectPacket.properties?.topic_alias_maximum ?? 0,
           cleanStart: this.#connectPacket.clean_start ?? true,
           sessionExpiryInterval:
             this.#connectPacket.properties?.session_expiry_interval ?? 0,
           keepalive: this.#connectPacket.keepalive ?? 0,
-          maximumPacketSize: this.#connectPacket.properties
-            ?.maximum_packet_size,
+          maximumPacketSize:
+            this.#connectPacket.properties?.maximum_packet_size,
         };
       } catch (error: unknown) {
         if (!signal.aborted && !this.#closing) {
@@ -847,6 +906,7 @@ export class Client implements AsyncDisposable {
       const attempt = new AbortController();
       const attemptSignal = AbortSignal.any([signal, attempt.signal]);
       let reader: ReadableStreamDefaultReader<AllPacket> | undefined;
+      let onAttemptAbort: (() => void) | undefined;
       let writer: PacketWriter | undefined;
       let pingTimer: ReturnType<typeof setTimeout> | undefined;
       let receivedSuccessConnAck = false;
@@ -878,7 +938,8 @@ export class Client implements AsyncDisposable {
             type: permanent
               ? CustomPacketType.ConnectionRefused
               : CustomPacketType.FailedConnectionAttempt,
-            msg: ack.properties?.reason_string ??
+            msg:
+              ack.properties?.reason_string ??
               `ConnAck ${
                 ConnectReasonCode[
                   ack.connect_reason_code ?? ConnectReasonCode.Unspecified_error
@@ -904,14 +965,14 @@ export class Client implements AsyncDisposable {
           this.#connectPacket.client_id = ack.properties.assigned_client_id;
         }
         this.#writer.maximumPacketSize = ack.properties?.maximum_packet_size;
-        this.#outgoingAliases.maximum = ack.properties?.topic_alias_maximum ??
-          0;
-        this.#incomingAliasToTopic.clear();
+        this.#outgoingAliases.maximum =
+          ack.properties?.topic_alias_maximum ?? 0;
+        this.#incomingAliasToTopic.length = 0;
         this.#connectAck = ack;
         this.#enqueue(ack);
 
-        const keepalive = ack.properties?.server_keep_alive ??
-          negotiated.keepalive;
+        const keepalive =
+          ack.properties?.server_keep_alive ?? negotiated.keepalive;
         let awaitingPing = false;
         const pingIntervalMs = Math.max(100, keepalive * 1000 - 100);
         const pingTimeoutMs = Math.min(keepalive * 1000, 15_000);
@@ -922,7 +983,7 @@ export class Client implements AsyncDisposable {
           this.#enqueue({ type: CustomPacketType.PingFailed });
           attempt.abort();
         };
-        const armPing = () => {
+        const armPing = (delayMs = pingIntervalMs) => {
           if (keepalive <= 0 || attemptSignal.aborted || this.#closing) return;
           clearTimeout(pingTimer);
           pingTimer = setTimeout(() => {
@@ -931,6 +992,11 @@ export class Client implements AsyncDisposable {
               attemptSignal.aborted ||
               this.#closing
             ) {
+              return;
+            }
+            const elapsed = performance.now() - pingWriter.lastWriteTime;
+            if (elapsed >= 0 && elapsed < pingIntervalMs) {
+              armPing(Math.max(1, pingIntervalMs - elapsed));
               return;
             }
             awaitingPing = true;
@@ -948,12 +1014,19 @@ export class Client implements AsyncDisposable {
                   attempt.abort(error);
                 }
               });
-          }, pingIntervalMs);
+          }, delayMs);
         };
         armPing();
-        while (!attemptSignal.aborted && this.#closing === undefined) {
-          const result = await abortable(reader.read(), attemptSignal);
-          if (result.done) break;
+        const activeReader = reader;
+        onAttemptAbort = () => {
+          void activeReader.cancel().catch(() => undefined);
+        };
+        attemptSignal.addEventListener("abort", onAttemptAbort, { once: true });
+        const isStopped = () =>
+          attemptSignal.aborted || this.#closing !== undefined;
+        while (!isStopped()) {
+          const result = await reader.read();
+          if (result.done || isStopped()) break;
           if (result.value.type === ControlPacketType.PingResp) {
             awaitingPing = false;
             armPing();
@@ -1003,12 +1076,16 @@ export class Client implements AsyncDisposable {
           }
         }
       } finally {
+        if (onAttemptAbort) {
+          attemptSignal.removeEventListener("abort", onAttemptAbort);
+        }
         clearTimeout(pingTimer);
         pingTimer = undefined;
         const connected = this.#connectAck !== undefined;
         this.#connectAck = undefined;
         this.#negotiatedConnect = undefined;
         this.#writable = undefined;
+        this.#incomingAliasToTopic.length = 0;
         this.#clearPendingReplies();
         void reader?.cancel().catch(() => undefined);
         if (writer && writer !== this.#closingWriter) {
@@ -1018,7 +1095,8 @@ export class Client implements AsyncDisposable {
           if (permanentDisconnect) {
             this.#enqueue({
               type: CustomPacketType.ConnectionRefused,
-              msg: permanentDisconnect.properties?.reason_string ??
+              msg:
+                permanentDisconnect.properties?.reason_string ??
                 `Disconnect ${
                   DisconnectReasonCode[
                     permanentDisconnect.reason_code ??
@@ -1073,7 +1151,7 @@ export class Client implements AsyncDisposable {
       case ControlPacketType.Publish: {
         if (
           (packet.qos ?? QoS.At_most_once_delivery) !==
-            QoS.At_most_once_delivery
+          QoS.At_most_once_delivery
         ) {
           throw new MqttProtocolError(
             DisconnectReasonCode.Protocol_Error,
@@ -1090,7 +1168,7 @@ export class Client implements AsyncDisposable {
             );
           }
           if (packet.topic === "") {
-            const mapped = this.#incomingAliasToTopic.get(alias);
+            const mapped = this.#incomingAliasToTopic[alias];
             if (mapped === undefined) {
               throw new MqttProtocolError(
                 DisconnectReasonCode.Protocol_Error,
@@ -1099,7 +1177,7 @@ export class Client implements AsyncDisposable {
             }
             packet.topic = mapped;
           } else {
-            this.#incomingAliasToTopic.set(alias, packet.topic);
+            this.#incomingAliasToTopic[alias] = packet.topic;
           }
         }
         this.#enqueue(packet);
@@ -1195,29 +1273,51 @@ export class Client implements AsyncDisposable {
    * packets have been written to the transport.
    */
   async publishMany(packets: Iterable<ClientPublishPacket>): Promise<void> {
-    const writes = new Set<Promise<void>>();
+    let firstWrite: Promise<void> | undefined;
+    let extraWrites: Set<Promise<void>> | undefined;
     try {
       for (const packet of packets) {
-        writes.add(this.#enqueuePublish(packet));
+        const written = this.#enqueuePublish(packet);
+        if (firstWrite === undefined) {
+          firstWrite = written;
+        } else if (written !== firstWrite) {
+          if (extraWrites === undefined) {
+            extraWrites = new Set<Promise<void>>();
+            extraWrites.add(firstWrite);
+          }
+          extraWrites.add(written);
+        }
       }
     } catch (error) {
       // An iterator or packet validation may throw after submitting some of the packets.
-      void Promise.allSettled(writes);
+      if (extraWrites !== undefined) {
+        void Promise.allSettled(extraWrites);
+      } else if (firstWrite !== undefined) {
+        void firstWrite.catch(() => undefined);
+      }
       throw error;
     }
-    if (writes.size === 1) await writes.values().next().value;
-    else if (writes.size > 1) await Promise.all(writes);
+    if (extraWrites !== undefined) {
+      await Promise.all(extraWrites);
+    } else if (firstWrite !== undefined) {
+      await firstWrite;
+    }
   }
 
   #enqueuePublish(packet: ClientPublishPacket): Promise<void> {
     assertQoS0(packet.qos);
-    if (
-      (packet.properties as { subscription_identifier?: unknown } | undefined)
-        ?.subscription_identifier !== undefined
-    ) {
-      throw new Error(
-        "Client PUBLISH packets must not contain a subscription_identifier",
-      );
+    const props = packet.properties;
+    let alias: number | undefined;
+    if (props !== undefined) {
+      if (
+        (props as { subscription_identifier?: unknown })
+          .subscription_identifier !== undefined
+      ) {
+        throw new Error(
+          "Client PUBLISH packets must not contain a subscription_identifier",
+        );
+      }
+      alias = props.topic_alias;
     }
     const writer = this.#requireWriter();
     if (
@@ -1226,17 +1326,26 @@ export class Client implements AsyncDisposable {
     ) {
       throw new Error("The broker does not support retained messages");
     }
-    const alias = packet.properties?.topic_alias;
     if (alias !== undefined && alias > this.#outgoingAliases.maximum) {
       throw new Error(`Topic alias ${alias} exceeds the broker maximum`);
     }
-    const preview = alias === undefined
-      ? this.#outgoingAliases.previewPublish(packet.topic)
-      : undefined;
-    const message = serializePublishPacket(packet, this.#writer, preview);
+    const hasPreview =
+      alias === undefined &&
+      this.#outgoingAliases.previewPublishInto(
+        packet.topic,
+        this.#publishOverride,
+      );
+    const message = serializePublishPacket(
+      packet,
+      this.#writer,
+      hasPreview ? this.#publishOverride : undefined,
+    );
     const written = writer.write(message);
-    if (preview) this.#outgoingAliases.commitPublish(packet.topic, preview);
-    else if (alias !== undefined) this.#outgoingAliases.reserveExplicit(alias);
+    if (hasPreview) {
+      this.#outgoingAliases.commitPublish(packet.topic, this.#publishOverride);
+    } else if (alias !== undefined) {
+      this.#outgoingAliases.reserveExplicit(alias);
+    }
     return written;
   }
 

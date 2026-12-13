@@ -817,17 +817,15 @@ describe("MQTT Client protocol compliance", () => {
   });
 
   test("rejects invalid Server DISCONNECT (session_expiry_interval or Disconnect_with_Will_Message)", async () => {
-    for (
-      const badDisconnect of [
-        {
-          reason_code: m.DisconnectReasonCode.Normal_disconnection,
-          properties: { session_expiry_interval: 10 as m.Seconds },
-        },
-        {
-          reason_code: m.DisconnectReasonCode.Disconnect_with_Will_Message,
-        },
-      ]
-    ) {
+    for (const badDisconnect of [
+      {
+        reason_code: m.DisconnectReasonCode.Normal_disconnection,
+        properties: { session_expiry_interval: 10 as m.Seconds },
+      },
+      {
+        reason_code: m.DisconnectReasonCode.Disconnect_with_Will_Message,
+      },
+    ]) {
       const broker = installMockWebSocketStream();
       await using client = new m.Client(
         "ws://broker.invalid",
@@ -1337,14 +1335,12 @@ describe("MQTT Client protocol compliance", () => {
     assert(client.isConnected);
 
     // Server-only DISCONNECT reason codes (MQTT 5.0 Table 3-13) must be rejected on client.close()
-    for (
-      const serverOnlyCode of [
-        m.DisconnectReasonCode.Retain_not_supported,
-        m.DisconnectReasonCode.Maximum_connect_time,
-        m.DisconnectReasonCode.Subscription_Identifiers_not_supported,
-        m.DisconnectReasonCode.Wildcard_Subscriptions_not_supported,
-      ]
-    ) {
+    for (const serverOnlyCode of [
+      m.DisconnectReasonCode.Retain_not_supported,
+      m.DisconnectReasonCode.Maximum_connect_time,
+      m.DisconnectReasonCode.Subscription_Identifiers_not_supported,
+      m.DisconnectReasonCode.Wildcard_Subscriptions_not_supported,
+    ]) {
       await assertRejects(
         () => client.close({ reason_code: serverOnlyCode }),
         Error,
@@ -1411,14 +1407,12 @@ describe("MQTT Client protocol compliance", () => {
   });
 
   test("stops reconnecting on permanent server DISCONNECT reasons, retries on transient ones", async () => {
-    for (
-      const reason of [
-        m.DisconnectReasonCode.Session_taken_over,
-        m.DisconnectReasonCode.Not_authorized,
-        m.DisconnectReasonCode.Server_moved,
-        m.DisconnectReasonCode.Use_another_server,
-      ]
-    ) {
+    for (const reason of [
+      m.DisconnectReasonCode.Session_taken_over,
+      m.DisconnectReasonCode.Not_authorized,
+      m.DisconnectReasonCode.Server_moved,
+      m.DisconnectReasonCode.Use_another_server,
+    ]) {
       const broker = installMockWebSocketStream();
       const client = new m.Client(
         "ws://broker.invalid",
@@ -1448,12 +1442,10 @@ describe("MQTT Client protocol compliance", () => {
     }
 
     // Transient Server_busy and Administrative_action (e.g. broker maintenance/restart) still reconnect.
-    for (
-      const transientReason of [
-        m.DisconnectReasonCode.Server_busy,
-        m.DisconnectReasonCode.Administrative_action,
-      ]
-    ) {
+    for (const transientReason of [
+      m.DisconnectReasonCode.Server_busy,
+      m.DisconnectReasonCode.Administrative_action,
+    ]) {
       const broker = installMockWebSocketStream();
       const client = new m.Client(
         "ws://broker.invalid",
@@ -1546,28 +1538,562 @@ describe("MQTT Client protocol compliance", () => {
       ["auto/b", undefined],
     ]);
   });
+
+  test("TopicAliasMapper intrusive LRU preserves exact eviction order, touch-before-full, and sparse high maximum", () => {
+    // 1. Touch before capacity is reached must promote the touched alias ahead of older ones.
+    {
+      const mapper = new m.TopicAliasMapper();
+      mapper.maximum = 3;
+      const out: m.AliasPreview = { topic_alias: 0 };
+
+      assertEquals(mapper.previewPublishInto("a", out), true);
+      assertEquals(out, { topic: undefined, topic_alias: 1 });
+      mapper.commitPublish("a", out);
+
+      assertEquals(mapper.previewPublishInto("b", out), true);
+      assertEquals(out, { topic: undefined, topic_alias: 2 });
+      mapper.commitPublish("b", out);
+
+      // Touch "a" BEFORE alias 3 is allocated -> LRU order becomes [2("b"), 1("a")].
+      assertEquals(mapper.previewPublishInto("a", out), true);
+      assertEquals(out, { topic: "", topic_alias: 1 });
+      mapper.commitPublish("a", out);
+
+      // Fill remaining slot 3 -> LRU order becomes [2("b"), 1("a"), 3("c")].
+      assertEquals(mapper.previewPublishInto("c", out), true);
+      assertEquals(out, { topic: undefined, topic_alias: 3 });
+      mapper.commitPublish("c", out);
+
+      // Next new topic must evict alias 2 ("b"), NOT alias 1 ("a").
+      assertEquals(mapper.previewPublishInto("d", out), true);
+      assertEquals(out, { topic: undefined, topic_alias: 2 });
+      mapper.commitPublish("d", out);
+
+      assertEquals(mapper.previewPublish("a"), { topic: "", topic_alias: 1 });
+      assertEquals(mapper.previewPublish("c"), { topic: "", topic_alias: 3 });
+      assertEquals(mapper.previewPublish("d"), { topic: "", topic_alias: 2 });
+      // "b" was evicted so previewing it returns the current LRU (alias 1).
+      assertEquals(mapper.previewPublish("b"), { topic_alias: 1 });
+    }
+
+    // 2. Unlinking head, middle, tail, and sole element via reserveExplicit.
+    {
+      const mapper = new m.TopicAliasMapper();
+      mapper.maximum = 4;
+      for (const topic of ["a", "b", "c", "d"]) {
+        mapper.preparePublish(topic);
+      }
+      // LRU is [1("a"), 2("b"), 3("c"), 4("d")]
+      mapper.reserveExplicit(2); // unlink middle -> [1, 3, 4]
+      mapper.reserveExplicit(1); // unlink head -> [3, 4]
+      mapper.reserveExplicit(4); // unlink tail -> [3]
+      assertEquals(mapper.previewPublish("e"), { topic_alias: 3 });
+      mapper.preparePublish("e");
+      assertEquals(mapper.previewPublish("e"), { topic: "", topic_alias: 3 });
+      mapper.reserveExplicit(3); // unlink sole element -> empty
+      const out: m.AliasPreview = { topic_alias: 99 };
+      assertEquals(mapper.previewPublishInto("f", out), false);
+      assertEquals(mapper.previewPublish("f"), undefined);
+    }
+
+    // 3. Sparse high topic_alias_maximum (65535) with few active aliases & explicit high alias.
+    {
+      const mapper = new m.TopicAliasMapper();
+      mapper.maximum = 65535;
+      mapper.reserveExplicit(65000);
+      const out: m.AliasPreview = { topic_alias: 0 };
+      for (let i = 1; i <= 10; i++) {
+        assertEquals(mapper.previewPublishInto(`t/${i}`, out), true);
+        assertEquals(out.topic, undefined);
+        assertEquals(out.topic_alias, i);
+        mapper.commitPublish(`t/${i}`, out);
+      }
+      for (let i = 1; i <= 10; i++) {
+        assertEquals(mapper.previewPublishInto(`t/${i}`, out), true);
+        assertEquals(out.topic, "");
+        assertEquals(out.topic_alias, i);
+      }
+      // Manual commit of sparse high alias grows cleanly and unlinks cleanly.
+      mapper.commitPublish("sparse/high", { topic_alias: 50000 });
+      assertEquals(mapper.previewPublish("sparse/high"), {
+        topic: "",
+        topic_alias: 50000,
+      });
+      mapper.reserveExplicit(50000);
+      assertEquals(mapper.previewPublish("sparse/high"), { topic_alias: 11 });
+      mapper.reset();
+      assertEquals(mapper.previewPublish("t/1"), { topic_alias: 1 });
+    }
+
+    // 4. Deterministic differential check against a reference Map-based LRU oracle.
+    {
+      const max = 6;
+      const mapper = new m.TopicAliasMapper();
+      mapper.maximum = max;
+
+      const refAliasToTopic = new Map<number, string>();
+      const refTopicToAlias = new Map<string, number>();
+      const refReserved = new Set<number>();
+      let refNextAlias = 1;
+      const refPreview = (topic: string): m.AliasPreview | undefined => {
+        const existing = refTopicToAlias.get(topic);
+        if (existing !== undefined) return { topic: "", topic_alias: existing };
+        if (refAliasToTopic.size + refReserved.size < max) {
+          while (
+            refNextAlias <= max &&
+            (refReserved.has(refNextAlias) || refAliasToTopic.has(refNextAlias))
+          ) {
+            refNextAlias++;
+          }
+          if (refNextAlias <= max) return { topic_alias: refNextAlias };
+        }
+        const lru = refAliasToTopic.keys().next().value;
+        return lru === undefined ? undefined : { topic_alias: lru };
+      };
+      const refCommit = (topic: string, preview: m.AliasPreview) => {
+        const alias = preview.topic_alias;
+        const old = refTopicToAlias.get(topic);
+        if (old !== undefined && old !== alias) {
+          refAliasToTopic.delete(old);
+          if (old < refNextAlias) refNextAlias = old;
+        }
+        const prev = refAliasToTopic.get(alias);
+        if (prev !== topic) {
+          if (prev !== undefined) refTopicToAlias.delete(prev);
+          refTopicToAlias.set(topic, alias);
+        }
+        refAliasToTopic.delete(alias);
+        refAliasToTopic.set(alias, topic);
+        if (alias === refNextAlias) refNextAlias++;
+      };
+
+      const topics = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
+      const out: m.AliasPreview = { topic_alias: 0 };
+      let seed = 0x1234_5678;
+      const rand = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed;
+      };
+      for (let step = 0; step < 300; step++) {
+        if (step === 100) {
+          mapper.reserveExplicit(3);
+          refReserved.add(3);
+          const existing = refAliasToTopic.get(3);
+          if (existing !== undefined) {
+            refAliasToTopic.delete(3);
+            refTopicToAlias.delete(existing);
+          }
+        } else if (step === 200) {
+          mapper.reset();
+          refAliasToTopic.clear();
+          refTopicToAlias.clear();
+          refReserved.clear();
+          refNextAlias = 1;
+        }
+        const topic = topics[rand() % topics.length] ?? "t0";
+        const expected = refPreview(topic);
+        const actual = mapper.previewPublish(topic);
+        assertEquals(actual, expected, `step ${step} topic=${topic}`);
+        const hasInto = mapper.previewPublishInto(topic, out);
+        assertEquals(hasInto, expected !== undefined);
+        if (expected) {
+          assertEquals(out.topic_alias, expected.topic_alias);
+          assertEquals(out.topic, expected.topic);
+          mapper.commitPublish(topic, out);
+          refCommit(topic, expected);
+        }
+      }
+    }
+  });
+
+  test("Keep-Alive defers PINGREQ during active outbound traffic per MQTT 5.0 §3.1.2.10", async () => {
+    vi.useFakeTimers();
+    const broker = installMockWebSocketStream({
+      onPacket(packet, ctx) {
+        if (packet.type === m.ControlPacketType.PingReq) {
+          ctx.send(Uint8Array.of(0xd0, 0x00));
+        }
+      },
+    });
+    const client = new m.Client(
+      "ws://broker.invalid",
+      { keepalive: 4 as m.Seconds },
+      { reconnectTime: null },
+    );
+    const reader = client.readable.getReader();
+    assertEquals(
+      (await reader.read()).value?.type,
+      m.ControlPacketType.ConnAck,
+    );
+
+    const pingCount = () =>
+      broker.sent.filter((p) => p.type === m.ControlPacketType.PingReq).length;
+
+    // Publish every 2s across 7.5s (nearly 2 full 4s keepalive intervals).
+    await vi.advanceTimersByTimeAsync(2_000);
+    await client.publish({ topic: m.asTopic("hb/1"), payload: "1" });
+    await vi.advanceTimersByTimeAsync(2_000);
+    assertEquals(pingCount(), 0, "outbound publish at 2s should defer PINGREQ");
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    await client.publish({ topic: m.asTopic("hb/2"), payload: "2" });
+    await vi.advanceTimersByTimeAsync(2_000);
+    assertEquals(
+      pingCount(),
+      0,
+      "outbound publish at 5.5s should continue deferring PINGREQ",
+    );
+
+    // Stop publishing -> PINGREQ must fire once idle for keepalive interval (~3.9s since 5.5s).
+    await vi.advanceTimersByTimeAsync(2_000);
+    assertEquals(pingCount(), 1, "PINGREQ should fire after outbound idle");
+    assert(client.isConnected);
+
+    reader.releaseLock();
+    await client.close();
+    assertEquals(vi.getTimerCount(), 0);
+  });
+
+  test("publishMany handles empty, single-batch, >256KiB multi-chunk, and multi-batch rejection safely", async () => {
+    // 1. Empty, single-batch, and >256KiB multi-chunk (retaining raw chunks in sink to verify ownership safety).
+    {
+      const retainedChunks: Uint8Array[] = [];
+      const parsed: m.PublishPacket[] = [];
+      vi.stubGlobal(
+        "WebSocketStream",
+        class {
+          opened = Promise.resolve({
+            protocol: "mqtt",
+            readable: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  m.serializeConnAckPacket(
+                    { properties: { topic_alias_maximum: 4 } },
+                    new m.Writer(),
+                  ),
+                );
+              },
+            }),
+            writable: new WritableStream<Uint8Array>({
+              write(bytes) {
+                // Retain the exact Uint8Array reference without copying.
+                retainedChunks.push(bytes);
+              },
+            }),
+          });
+        },
+      );
+      await using client = new m.Client(
+        "ws://broker.invalid",
+        {},
+        { reconnectTime: null },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+      reader.releaseLock();
+
+      // Empty iterable
+      await client.publishMany([]);
+
+      // Single-batch small publishes
+      await client.publishMany(
+        Array.from({ length: 20 }, (_, i) => ({
+          topic: m.asTopic(`batch/${i % 3}`),
+          payload: `msg-${i}`,
+        })),
+      );
+
+      // >256 KiB batch (6 x 64 KiB = 384 KiB) split across multiple transport chunks
+      const largePayloads = Array.from({ length: 6 }, (_, i) =>
+        new Uint8Array(64 * 1024).fill(i + 1),
+      );
+      await client.publishMany(
+        largePayloads.map((payload, i) => ({
+          topic: m.asTopic(`large/${i}`),
+          payload,
+        })),
+      );
+
+      // Decode all retained chunks AFTER all writes completed to ensure no buffer aliasing occurred.
+      for (const chunk of retainedChunks) {
+        const dr = new DataReader(chunk);
+        while (dr.hasMoreData) {
+          const pkt = m.deserializePacket(mustReadFixedHeader(dr), dr);
+          if (pkt.type === m.ControlPacketType.Publish) parsed.push(pkt);
+        }
+      }
+      assertEquals(parsed.length, 26);
+      assertEquals(parsed[0]?.payload, "msg-0");
+      assertEquals(parsed[19]?.payload, "msg-19");
+      for (let i = 0; i < 6; i++) {
+        const payload = parsed[20 + i]?.payload;
+        assert(payload instanceof DataReader);
+        const bytes = payload.asUint8Array();
+        assertEquals(bytes.byteLength, 64 * 1024);
+        assertEquals(bytes[0], i + 1);
+        assertEquals(bytes[64 * 1024 - 1], i + 1);
+      }
+    }
+
+    // 2. Multi-batch (distinct promises): first packet queued, second exceeds queue cap,
+    //    and third throws synchronously -> must reject cleanly with zero unhandled rejections.
+    {
+      const holdWrite = Promise.withResolvers<undefined>();
+      installMockWebSocketStream({
+        onPacket(packet) {
+          if (packet.type === m.ControlPacketType.Publish) {
+            return holdWrite.promise;
+          }
+        },
+      });
+      await using client = new m.Client(
+        "ws://broker.invalid",
+        {},
+        { reconnectTime: null },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+      reader.releaseLock();
+
+      function* failingMultiPromiseBatch(): Generator<m.ClientPublishPacket> {
+        yield { topic: m.asTopic("ok/1"), payload: "first" };
+        // Exceeds MAX_QUEUED_BYTES -> returns a distinct rejected Promise
+        yield {
+          topic: m.asTopic("too/big"),
+          payload: new Uint8Array(16 * 1024 * 1024 + 1),
+        };
+        // Synchronous throw after two distinct promises have been collected
+        throw new Error("iterator failed");
+      }
+
+      await assertRejects(
+        () => client.publishMany(failingMultiPromiseBatch()),
+        Error,
+        "iterator failed",
+      );
+
+      // Multi-promise without sync throw -> rejects with queue limit error
+      await assertRejects(
+        () =>
+          client.publishMany([
+            { topic: m.asTopic("ok/2"), payload: "second" },
+            {
+              topic: m.asTopic("too/big"),
+              payload: new Uint8Array(16 * 1024 * 1024 + 1),
+            },
+          ]),
+        Error,
+        "exceeded its limit",
+      );
+
+      holdWrite.resolve(undefined);
+    }
+  });
+
+  test("resolves incoming topic alias array lookups including high aliases and resets on reconnect", async () => {
+    const broker = installMockWebSocketStream();
+    await using client = new m.Client(
+      "ws://broker.invalid",
+      { properties: { topic_alias_maximum: 1000 } },
+      { reconnectTime: 10 as m.Milliseconds },
+    );
+    const reader = client.readable.getReader();
+    assertEquals(
+      (await reader.read()).value?.type,
+      m.ControlPacketType.ConnAck,
+    );
+
+    // Register alias 1 and sparse high alias 500, then resolve alias-only publishes and remap alias 1.
+    broker.send(
+      m.serializePublishPacket(
+        {
+          topic: m.asTopic("sensor/a"),
+          payload: "1",
+          properties: { topic_alias: 1 },
+        },
+        new m.Writer(),
+      ),
+    );
+    broker.send(
+      m.serializePublishPacket(
+        {
+          topic: m.asTopic("sensor/high"),
+          payload: "2",
+          properties: { topic_alias: 500 },
+        },
+        new m.Writer(),
+      ),
+    );
+    broker.send(
+      m.serializePublishPacket(
+        {
+          topic: "" as m.Topic,
+          payload: "3",
+          properties: { topic_alias: 1 },
+        },
+        new m.Writer(),
+      ),
+    );
+    broker.send(
+      m.serializePublishPacket(
+        {
+          topic: "" as m.Topic,
+          payload: "4",
+          properties: { topic_alias: 500 },
+        },
+        new m.Writer(),
+      ),
+    );
+    broker.send(
+      m.serializePublishPacket(
+        {
+          topic: m.asTopic("sensor/remapped"),
+          payload: "5",
+          properties: { topic_alias: 1 },
+        },
+        new m.Writer(),
+      ),
+    );
+    broker.send(
+      m.serializePublishPacket(
+        {
+          topic: "" as m.Topic,
+          payload: "6",
+          properties: { topic_alias: 1 },
+        },
+        new m.Writer(),
+      ),
+    );
+
+    const topics: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const next = (await reader.read()).value;
+      assert(next?.type === m.ControlPacketType.Publish);
+      topics.push(next.topic);
+    }
+    assertEquals(topics, [
+      "sensor/a",
+      "sensor/high",
+      "sensor/a",
+      "sensor/high",
+      "sensor/remapped",
+      "sensor/remapped",
+    ]);
+
+    // Trigger reconnect; previously mapped aliases must be cleared on the new connection.
+    broker.closeReadable();
+    assertEquals(
+      (await reader.read()).value?.type,
+      m.CustomPacketType.ConnectionClosed,
+    );
+    assertEquals(
+      (await deadline(reader.read(), 500)).value?.type,
+      m.ControlPacketType.ConnAck,
+    );
+
+    broker.send(
+      m.serializePublishPacket(
+        {
+          topic: "" as m.Topic,
+          payload: "stale",
+          properties: { topic_alias: 1 },
+        },
+        new m.Writer(),
+      ),
+    );
+    assertEquals((await reader.read()).value?.type, m.CustomPacketType.Error);
+    assertEquals(
+      (await reader.read()).value?.type,
+      m.CustomPacketType.ConnectionClosed,
+    );
+    reader.releaseLock();
+    assertEquals(broker.sent.at(-1), {
+      type: m.ControlPacketType.Disconnect,
+      reason_code: m.DisconnectReasonCode.Protocol_Error,
+    });
+  });
+
+  test("subscribe() handles SUBACK arriving before write settles and frees packet ID on write failure", async () => {
+    const releaseWrite = Promise.withResolvers<undefined>();
+    let failNextSubscribe = false;
+    installMockWebSocketStream({
+      onPacket(packet, ctx) {
+        if (packet.type === m.ControlPacketType.Subscribe) {
+          if (failNextSubscribe) {
+            return Promise.reject(new Error("subscribe write failed"));
+          }
+          // Send SUBACK immediately while the transport write promise is still pending.
+          ctx.send(
+            m.serializeSubAckPacket(
+              {
+                packet_identifier: packet.packet_identifier,
+                reason_codes: [m.SubAckReasonCode.Granted_QoS_0],
+              },
+              new m.Writer(),
+            ),
+          );
+          return releaseWrite.promise;
+        }
+      },
+    });
+    await using client = new m.Client(
+      "ws://broker.invalid",
+      {},
+      { reconnectTime: null },
+    );
+    const reader = client.readable.getReader();
+    assertEquals(
+      (await reader.read()).value?.type,
+      m.ControlPacketType.ConnAck,
+    );
+
+    const subPromise = client.subscribe({
+      subscriptions: [{ topic: m.asTopicFilter("early/ack") }],
+    });
+    // Give read loop time to process SUBACK before write settles.
+    await new Promise((r) => setTimeout(r, 10));
+    releaseWrite.resolve(undefined);
+    const subAck = await subPromise;
+    assertEquals(subAck.reason_codes, [m.SubAckReasonCode.Granted_QoS_0]);
+
+    // Write failure rejects subscribe cleanly without unhandled rejections.
+    failNextSubscribe = true;
+    await assertRejects(
+      () =>
+        client.subscribe({
+          subscriptions: [{ topic: m.asTopicFilter("fail/write") }],
+        }),
+      Error,
+      "subscribe write failed",
+    );
+    reader.releaseLock();
+  });
 });
 
 describe("MQTT Client shutdown and timer cleanup", () => {
   test("close() clears pingTimer for client keepalive and server_keep_alive", async () => {
     vi.useFakeTimers();
 
-    for (
-      const [label, connectPacket, autoConnAck] of [
-        [
-          "client keepalive",
-          { keepalive: 30 as m.Seconds },
-          {} as m.MakeSerializePacketType<m.ConnAckPacket>,
-        ],
-        [
-          "server_keep_alive override",
-          { keepalive: 0 as m.Seconds },
-          {
-            properties: { server_keep_alive: 15 as m.Seconds },
-          } as m.MakeSerializePacketType<m.ConnAckPacket>,
-        ],
-      ] as const
-    ) {
+    for (const [label, connectPacket, autoConnAck] of [
+      [
+        "client keepalive",
+        { keepalive: 30 as m.Seconds },
+        {} as m.MakeSerializePacketType<m.ConnAckPacket>,
+      ],
+      [
+        "server_keep_alive override",
+        { keepalive: 0 as m.Seconds },
+        {
+          properties: { server_keep_alive: 15 as m.Seconds },
+        } as m.MakeSerializePacketType<m.ConnAckPacket>,
+      ],
+    ] as const) {
       const broker = installMockWebSocketStream({ autoConnAck });
       const client = new m.Client("ws://broker.invalid", connectPacket, {
         reconnectTime: null,
