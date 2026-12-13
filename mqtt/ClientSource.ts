@@ -52,15 +52,6 @@ export class ClientSource implements UnderlyingSource<
 > {
   #controller?: ReadableStreamDefaultController<AllPacket | CustomPackets>;
   #closed = false;
-  #ready?: PromiseWithResolvers<undefined>;
-
-  #notifyReady(): void {
-    const ready = this.#ready;
-    if (ready !== undefined) {
-      this.#ready = undefined;
-      ready.resolve(undefined);
-    }
-  }
 
   /**
    * Called when the stream starts. Stores the controller reference.
@@ -74,37 +65,6 @@ export class ClientSource implements UnderlyingSource<
     }
     this.#controller = controller;
     this.#closed = false;
-  }
-
-  /** Called by the stream when the consumer wants more data. */
-  pull() {
-    this.#notifyReady();
-  }
-
-  /**
-   * Waits until the readable stream has capacity (`desiredSize > 0`).
-   * Resolves immediately when the stream is closed/cancelled or `signal` aborts.
-   */
-  async waitForReady(signal?: AbortSignal): Promise<void> {
-    while (!this.#closed && !signal?.aborted) {
-      const desiredSize = this.#controller?.desiredSize;
-      if (desiredSize == null || desiredSize > 0) return;
-      const ready = (this.#ready ??= Promise.withResolvers<undefined>());
-      if (!signal) {
-        await ready.promise;
-        continue;
-      }
-      await new Promise<void>((resolve) => {
-        const onAbort = () => {
-          resolve();
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        void ready.promise.then(() => {
-          signal.removeEventListener("abort", onAbort);
-          resolve();
-        });
-      });
-    }
   }
 
   /**
@@ -121,7 +81,6 @@ export class ClientSource implements UnderlyingSource<
   close() {
     if (!this.#closed && this.#controller) {
       this.#closed = true;
-      this.#notifyReady();
       this.#controller.close();
     }
   }
@@ -133,7 +92,6 @@ export class ClientSource implements UnderlyingSource<
   error(err: Error) {
     if (!this.#closed && this.#controller) {
       this.#closed = true;
-      this.#notifyReady();
       this.#controller.error(err);
     }
   }
@@ -141,6 +99,5 @@ export class ClientSource implements UnderlyingSource<
   /** Called when the stream is cancelled. */
   cancel() {
     this.#closed = true;
-    this.#notifyReady();
   }
 }

@@ -1163,8 +1163,6 @@ export class Client implements AsyncDisposable {
           );
         }
         while (this.#shouldContinueReading(attemptSignal)) {
-          await this.#source.waitForReady(attemptSignal);
-          if (!this.#shouldContinueReading(attemptSignal)) break;
           const result = await abortable(reader.read(), attemptSignal);
           if (result.done) break;
           if (result.value.type === ControlPacketType.PingResp) {

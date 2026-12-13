@@ -1,6 +1,6 @@
 {
   "name": "ts-zeug",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "description": "MQTT 5.0 client and MessagePack utilities for Node.js, Deno, Bun and the browser.",
   "author": "Bernd Amend <typescript@berndamend.de>",
   "license": "MIT",

@@ -1004,7 +1004,7 @@ describe("MQTT Client protocol compliance", () => {
     assert(!broker.abortedWritable);
   });
 
-  test("ClientSource applies backpressure while open and continues protocol handling after cancel until explicit close()", async () => {
+  test("protocol handling (subscribe/unsubscribe) continues while readable is unread or cancelled until explicit close()", async () => {
     const broker = installMockWebSocketStream({
       onPacket(packet, ctx) {
         if (packet.type === m.ControlPacketType.Subscribe) {
@@ -1013,6 +1013,16 @@ describe("MQTT Client protocol compliance", () => {
               {
                 packet_identifier: packet.packet_identifier,
                 reason_codes: [m.SubAckReasonCode.Granted_QoS_0],
+              },
+              new m.Writer(),
+            ),
+          );
+        } else if (packet.type === m.ControlPacketType.Unsubscribe) {
+          ctx.send(
+            m.serializeUnsubAckPacket(
+              {
+                packet_identifier: packet.packet_identifier,
+                reason_codes: [m.UnsubAckReasonCode.Success],
               },
               new m.Writer(),
             ),
@@ -1032,8 +1042,7 @@ describe("MQTT Client protocol compliance", () => {
       m.ControlPacketType.ConnAck,
     );
 
-    // Enqueue 2 publishes without reading: the first fills highWaterMark (desiredSize becomes 0),
-    // pausing further reads from the broker until the consumer reads or cancels.
+    // Enqueue publishes without reading them from client.readable.
     broker.send(
       m.serializePublishPacket(
         { topic: m.asTopic("bp/1"), payload: "1" },
@@ -1048,28 +1057,123 @@ describe("MQTT Client protocol compliance", () => {
     );
     await new Promise((r) => setTimeout(r, 20));
 
-    // A subscribe while paused won't receive SUBACK until backpressure clears.
-    let subResolved = false;
-    const subPromise = client
-      .subscribe({ subscriptions: [{ topic: m.asTopicFilter("bp/#") }] })
-      .then((ack) => {
-        subResolved = true;
-        return ack;
-      });
-    await new Promise((r) => setTimeout(r, 20));
-    assert(!subResolved);
-
-    // Cancelling client.readable must NOT auto-close Client, and must immediately
-    // unblock backpressure so protocol handling (SUBACK) completes!
-    await reader.cancel();
-    const subAck = await deadline(subPromise, 1000);
+    // subscribe() and unsubscribe() still complete immediately while readable has unread packets.
+    const subAck = await deadline(
+      client.subscribe({ subscriptions: [{ topic: m.asTopicFilter("bp/#") }] }),
+      1000,
+    );
     assertEquals(subAck.reason_codes, [m.SubAckReasonCode.Granted_QoS_0]);
-    assert(client.isConnected);
 
-    // Explicit client.close() still works cleanly afterwards.
+    const unsubAck = await deadline(
+      client.unsubscribe({ topic_filters: [m.asTopicFilter("bp/#")] }),
+      1000,
+    );
+    assertEquals(unsubAck.reason_codes, [m.UnsubAckReasonCode.Success]);
+
+    // Cancelling client.readable must NOT auto-close Client; protocol handling and explicit close() still work.
+    await reader.cancel();
+    assert(client.isConnected);
+    const subAckAfterCancel = await deadline(
+      client.subscribe({ subscriptions: [{ topic: m.asTopicFilter("bp/#") }] }),
+      1000,
+    );
+    assertEquals(subAckAfterCancel.reason_codes, [
+      m.SubAckReasonCode.Granted_QoS_0,
+    ]);
+
     await client.close();
     assert(!client.isConnected);
     assertEquals(broker.sent.at(-1)?.type, m.ControlPacketType.Disconnect);
+  });
+
+  test("sequential subscribe() inside for-await does not deadlock when a retained PUBLISH arrives", async () => {
+    installMockWebSocketStream({
+      onPacket(packet, ctx) {
+        if (packet.type === m.ControlPacketType.Subscribe) {
+          ctx.send(
+            m.serializeSubAckPacket(
+              {
+                packet_identifier: packet.packet_identifier,
+                reason_codes: [m.SubAckReasonCode.Granted_QoS_0],
+              },
+              new m.Writer(),
+            ),
+          );
+          ctx.send(
+            m.serializePublishPacket(
+              {
+                topic: m.asTopic("retained/topic"),
+                payload: "value",
+                retain: true,
+              },
+              new m.Writer(),
+            ),
+          );
+        }
+      },
+    });
+
+    await using client = new m.Client(
+      "ws://broker.invalid",
+      { keepalive: 5 as m.Seconds },
+      { reconnectTime: null },
+    );
+
+    let receivedRetained = 0;
+    for await (const packet of client.readable) {
+      if (packet.type === m.ControlPacketType.ConnAck) {
+        await deadline(
+          client.subscribe({
+            subscriptions: [{ topic: m.asTopicFilter("a/#") }],
+          }),
+          1000,
+        );
+        // The first subscribe triggered a retained PUBLISH (filling highWaterMark to 0);
+        // a second subscribe inside the same handler must still resolve immediately.
+        await deadline(
+          client.subscribe({
+            subscriptions: [{ topic: m.asTopicFilter("b/#") }],
+          }),
+          1000,
+        );
+      } else if (packet.type === m.ControlPacketType.Publish) {
+        receivedRetained++;
+        if (receivedRetained === 2) break;
+      }
+    }
+    assertEquals(receivedRetained, 2);
+  });
+
+  test("Keep-Alive PINGRESP is still processed while readable stream is backpressured", async () => {
+    vi.useFakeTimers();
+    const broker = installMockWebSocketStream({
+      onPacket(packet, ctx) {
+        if (packet.type === m.ControlPacketType.PingReq) {
+          ctx.send(Uint8Array.of(0xd0, 0x00)); // PINGRESP
+        }
+      },
+    });
+
+    const client = new m.Client(
+      "ws://broker.invalid",
+      { keepalive: 2 as m.Seconds },
+      { reconnectTime: null },
+    );
+    // Do NOT read ConnAck (readable stays backpressured with desiredSize === 0).
+    await vi.advanceTimersByTimeAsync(10);
+    assert(client.isConnected);
+
+    // Advance across multiple keepalive cycles -> PINGRESP must be read each time so
+    // the connection stays alive instead of failing with PingFailed.
+    await vi.advanceTimersByTimeAsync(6_000);
+    assert(client.isConnected);
+    const pingCount = broker.sent.filter(
+      (p) => p.type === m.ControlPacketType.PingReq,
+    ).length;
+    assert(pingCount >= 2, `expected >= 2 PINGREQ packets, got ${pingCount}`);
+
+    await client.close();
+    assertEquals(vi.getTimerCount(), 0);
   });
 
   test("Client.close() does not deadlock when readable stream is backpressured", async () => {
@@ -1355,6 +1459,493 @@ describe("MQTT Client protocol compliance", () => {
       ["explicit/two", 2],
       ["auto/b", undefined],
     ]);
+  });
+});
+
+describe("MQTT Client shutdown and timer cleanup", () => {
+  test("close() clears pingTimer for client keepalive and server_keep_alive", async () => {
+    vi.useFakeTimers();
+
+    for (const [label, connectPacket, autoConnAck] of [
+      [
+        "client keepalive",
+        { keepalive: 30 as m.Seconds },
+        {} as m.MakeSerializePacketType<m.ConnAckPacket>,
+      ],
+      [
+        "server_keep_alive override",
+        { keepalive: 0 as m.Seconds },
+        {
+          properties: { server_keep_alive: 15 as m.Seconds },
+        } as m.MakeSerializePacketType<m.ConnAckPacket>,
+      ],
+    ] as const) {
+      const broker = installMockWebSocketStream({ autoConnAck });
+      const client = new m.Client("ws://broker.invalid", connectPacket, {
+        reconnectTime: null,
+      });
+      const stream = client.readable;
+      const reader = stream.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+        label,
+      );
+      assert(
+        vi.getTimerCount() > 0,
+        `${label}: expected active pingTimer while connected`,
+      );
+
+      await client.close();
+      assertEquals(
+        vi.getTimerCount(),
+        0,
+        `${label}: timers leaked after close`,
+      );
+      assert(!client.isConnected);
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.CustomPacketType.CloseLocally,
+      );
+      assert((await reader.read()).done);
+      reader.releaseLock();
+
+      const pingsBefore = broker.sent.filter(
+        (p) => p.type === m.ControlPacketType.PingReq,
+      ).length;
+      await vi.advanceTimersByTimeAsync(120_000);
+      assertEquals(
+        broker.sent.filter((p) => p.type === m.ControlPacketType.PingReq)
+          .length,
+        pingsBefore,
+        `${label}: pingTimer must not fire after close`,
+      );
+    }
+  });
+
+  test("close() clears both pingTimer and pingResponseTimer while PINGREQ is in flight", async () => {
+    vi.useFakeTimers();
+    const broker = installMockWebSocketStream();
+    const client = new m.Client(
+      "ws://broker.invalid",
+      { keepalive: 10 as m.Seconds },
+      { reconnectTime: null },
+    );
+    const reader = client.readable.getReader();
+    assertEquals(
+      (await reader.read()).value?.type,
+      m.ControlPacketType.ConnAck,
+    );
+
+    // Advance until PINGREQ is sent without answering PINGRESP -> both
+    // pingTimer (interval) and pingResponseTimer (timeout) are active.
+    await vi.advanceTimersByTimeAsync(10_000);
+    assert(
+      broker.sent.some((p) => p.type === m.ControlPacketType.PingReq),
+      "expected PINGREQ to be sent",
+    );
+    assert(
+      vi.getTimerCount() >= 2,
+      "expected both pingTimer and pingResponseTimer to be active",
+    );
+
+    await client.close();
+    assertEquals(vi.getTimerCount(), 0);
+    assert(!client.isConnected);
+    assertEquals(
+      (await reader.read()).value?.type,
+      m.CustomPacketType.CloseLocally,
+    );
+    assert((await reader.read()).done);
+    reader.releaseLock();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    assertEquals(vi.getTimerCount(), 0);
+  });
+
+  test("close() clears ping timers even when graceful DISCONNECT or transport close times out", async () => {
+    vi.useFakeTimers();
+
+    // 1. Transport close() never resolves -> deadline expires after 1s
+    {
+      const broker = installMockWebSocketStream({
+        onWritableClose: () => new Promise(() => undefined),
+      });
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 5 as m.Seconds },
+        { reconnectTime: null },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+      assert(vi.getTimerCount() > 0);
+
+      const closePromise = client.close();
+      await vi.advanceTimersByTimeAsync(1_100);
+      await closePromise;
+
+      assert(broker.closedWritable);
+      assertEquals(vi.getTimerCount(), 0);
+      assert(!client.isConnected);
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.CustomPacketType.CloseLocally,
+      );
+      assert((await reader.read()).done);
+      reader.releaseLock();
+    }
+
+    // 2. Writing DISCONNECT never resolves -> deadline expires after 1s
+    {
+      installMockWebSocketStream({
+        onPacket(packet) {
+          if (packet.type === m.ControlPacketType.Disconnect) {
+            return new Promise(() => undefined);
+          }
+        },
+      });
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 5 as m.Seconds },
+        { reconnectTime: null },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+      assert(vi.getTimerCount() > 0);
+
+      const closePromise = client.close();
+      await vi.advanceTimersByTimeAsync(1_100);
+      await closePromise;
+
+      assertEquals(vi.getTimerCount(), 0);
+      assert(!client.isConnected);
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.CustomPacketType.CloseLocally,
+      );
+      assert((await reader.read()).done);
+      reader.releaseLock();
+    }
+  });
+
+  test("close() during handshake or reconnect delay aborts immediately and leaves no timers", async () => {
+    vi.useFakeTimers();
+
+    // 1. Pending WebSocketStream.opened
+    {
+      let closed = false;
+      vi.stubGlobal(
+        "WebSocketStream",
+        class {
+          opened = new Promise(() => undefined);
+          close() {
+            closed = true;
+          }
+        },
+      );
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 30 as m.Seconds },
+        { reconnectTime: 60_000 as m.Milliseconds },
+      );
+      await client.close();
+      assert(closed);
+      assertEquals(vi.getTimerCount(), 0);
+    }
+
+    // 2. Opened transport waiting for CONNACK
+    {
+      const broker = installMockWebSocketStream({ autoConnAck: false });
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 30 as m.Seconds },
+        { reconnectTime: 60_000 as m.Milliseconds },
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await client.close();
+      assert(broker.abortedWritable);
+      assertEquals(vi.getTimerCount(), 0);
+    }
+
+    // 3. Waiting in reconnect delay
+    {
+      vi.stubGlobal(
+        "WebSocketStream",
+        class {
+          opened = Promise.reject(new Error("connect failed"));
+          close() {
+            // no-op
+          }
+        },
+      );
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 30 as m.Seconds },
+        { reconnectTime: 60_000 as m.Milliseconds },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.CustomPacketType.FailedConnectionAttempt,
+      );
+      assert(
+        vi.getTimerCount() > 0,
+        "expected reconnect delay timer to be active",
+      );
+
+      await client.close();
+      assertEquals(vi.getTimerCount(), 0);
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.CustomPacketType.CloseLocally,
+      );
+      assert((await reader.read()).done);
+      reader.releaseLock();
+    }
+  });
+
+  test("close() clears pingTimer when readable is backpressured or cancelled", async () => {
+    vi.useFakeTimers();
+
+    // 1. Unread / backpressured readable stream
+    {
+      installMockWebSocketStream();
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 5 as m.Seconds },
+        { reconnectTime: null },
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      assert(client.isConnected);
+      assert(vi.getTimerCount() > 0);
+
+      await client.close();
+      assertEquals(vi.getTimerCount(), 0);
+      assert(!client.isConnected);
+    }
+
+    // 2. Cancelled readable stream followed by explicit close()
+    {
+      installMockWebSocketStream();
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 5 as m.Seconds },
+        { reconnectTime: null },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+      await reader.cancel();
+      // Cancelling the stream alone keeps the client connected; close() shuts it down.
+      assert(client.isConnected);
+      assert(vi.getTimerCount() > 0);
+
+      await client.close();
+      assertEquals(vi.getTimerCount(), 0);
+      assert(!client.isConnected);
+    }
+  });
+
+  test("asyncDispose, concurrent close(), and close() -> open() -> close() leave no timers", async () => {
+    vi.useFakeTimers();
+    installMockWebSocketStream();
+
+    // 1. await using (Symbol.asyncDispose) on normal exit and on throw
+    {
+      await using client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 10 as m.Seconds },
+        { reconnectTime: null },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+      reader.releaseLock();
+      assert(vi.getTimerCount() > 0);
+    }
+    assertEquals(vi.getTimerCount(), 0);
+
+    await assertRejects(
+      async () => {
+        await using client = new m.Client(
+          "ws://broker.invalid",
+          { keepalive: 10 as m.Seconds },
+          { reconnectTime: null },
+        );
+        for await (const packet of client.readable) {
+          if (packet.type === m.ControlPacketType.ConnAck) {
+            assert(vi.getTimerCount() > 0);
+            throw new Error("boom");
+          }
+        }
+      },
+      Error,
+      "boom",
+    );
+    assertEquals(vi.getTimerCount(), 0);
+
+    // 2. Concurrent / repeated close() and re-open lifecycle
+    const client = new m.Client(
+      "ws://broker.invalid",
+      { keepalive: 10 as m.Seconds },
+      { reconnectTime: null },
+    );
+    let reader = client.readable.getReader();
+    assertEquals(
+      (await reader.read()).value?.type,
+      m.ControlPacketType.ConnAck,
+    );
+    reader.releaseLock();
+    assert(vi.getTimerCount() > 0);
+
+    await Promise.all([client.close(), client.close()]);
+    await client.close();
+    assertEquals(vi.getTimerCount(), 0);
+
+    // Re-open creates a fresh pingTimer, and closing again cleans it up completely.
+    client.open();
+    reader = client.readable.getReader();
+    assertEquals(
+      (await reader.read()).value?.type,
+      m.ControlPacketType.ConnAck,
+    );
+    reader.releaseLock();
+    assert(vi.getTimerCount() > 0);
+
+    await client.close();
+    assertEquals(vi.getTimerCount(), 0);
+  });
+
+  test("server-initiated disconnect and ping timeout clean up all timers without close()", async () => {
+    vi.useFakeTimers();
+
+    // 1. Broker closes transport with reconnectTime: null
+    {
+      const broker = installMockWebSocketStream();
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 10 as m.Seconds },
+        { reconnectTime: null },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+      assert(vi.getTimerCount() > 0);
+
+      broker.closeReadable();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.CustomPacketType.ConnectionClosed,
+      );
+      assert((await reader.read()).done);
+      reader.releaseLock();
+      assertEquals(vi.getTimerCount(), 0);
+    }
+
+    // 2. Permanent server DISCONNECT with reconnectTime enabled
+    {
+      const broker = installMockWebSocketStream();
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 10 as m.Seconds },
+        { reconnectTime: 1_000 as m.Milliseconds },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+      assert(vi.getTimerCount() > 0);
+
+      broker.send(
+        m.serializeDisconnectPacket(
+          { reason_code: m.DisconnectReasonCode.Session_taken_over },
+          new m.Writer(),
+        ),
+      );
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.Disconnect,
+      );
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.CustomPacketType.ConnectionRefused,
+      );
+      assert((await reader.read()).done);
+      reader.releaseLock();
+      assertEquals(vi.getTimerCount(), 0);
+    }
+
+    // 3. Ping timeout with reconnectTime: null
+    {
+      installMockWebSocketStream();
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 5 as m.Seconds },
+        { reconnectTime: null },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+      await vi.advanceTimersByTimeAsync(11_000);
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.CustomPacketType.PingFailed,
+      );
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.CustomPacketType.ConnectionClosed,
+      );
+      assert((await reader.read()).done);
+      reader.releaseLock();
+      assertEquals(vi.getTimerCount(), 0);
+    }
+  });
+
+  test("real timers do not remain active in Node.js after close() with keepalive > 0", async () => {
+    const countTimeouts = () =>
+      process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+
+    installMockWebSocketStream();
+    const baseline = countTimeouts();
+
+    const client = new m.Client(
+      "ws://broker.invalid",
+      { keepalive: 30 as m.Seconds },
+      { reconnectTime: null },
+    );
+    const reader = client.readable.getReader();
+    assertEquals(
+      (await reader.read()).value?.type,
+      m.ControlPacketType.ConnAck,
+    );
+    assert(
+      countTimeouts() > baseline,
+      "expected real pingTimer Timeout handle while connected",
+    );
+
+    reader.releaseLock();
+    await client.close();
+    assertEquals(
+      countTimeouts(),
+      baseline,
+      "expected no leaked Timeout handles after close()",
+    );
   });
 });
 

@@ -247,4 +247,90 @@ describe.skipIf(!hasMosquitto)("MQTT Client (QoS 0 against Mosquitto)", () => {
       await subClient.close();
     }
   });
+
+  for (const transport of ["tcp", "ws"] as const) {
+    test(`cleanly closes with active keepalive ping timer over ${transport}`, async () => {
+      const countResources = (kind: string) =>
+        process.getActiveResourcesInfo().filter((r) => r === kind).length;
+      const url = transport === "tcp" ? tcpUrl : wsUrl;
+      const baselineTimeouts = countResources("Timeout");
+      const baselineSockets = countResources("TCPSocketWrap");
+
+      const client = new Client(
+        url,
+        {
+          client_id: asClientID(
+            `keepalive-${transport}-${crypto.randomUUID()}`,
+          ),
+          keepalive: 1 as Seconds,
+        },
+        { reconnectTime: 100 as Milliseconds },
+      );
+      const stream = client.readable;
+      const reader = stream.getReader();
+      try {
+        await nextPacketOfType(reader, ControlPacketType.ConnAck);
+        // Wait past one keepalive interval so at least one PINGREQ/PINGRESP cycle runs.
+        await new Promise((r) => setTimeout(r, 1_100));
+        assert(client.isConnected);
+      } finally {
+        await deadline(client.close(), 2_000);
+        // Drain CloseLocally and verify stream closes cleanly.
+        while (!(await deadline(reader.read(), 1_000)).done) {
+          // drain
+        }
+        reader.releaseLock();
+      }
+      assert(!client.isConnected);
+      // Let microtask/close teardown of the underlying socket complete.
+      await new Promise((r) => setTimeout(r, 50));
+      assert(
+        countResources("Timeout") <= baselineTimeouts,
+        `expected no leaked Timeout handles after closing ${transport} client`,
+      );
+      assert(
+        countResources("TCPSocketWrap") <= baselineSockets,
+        `expected no leaked TCPSocketWrap handles after closing ${transport} client`,
+      );
+    });
+
+    test(`await using cleanly disposes active keepalive ping timer over ${transport} after breaking out of for-await`, async () => {
+      const countResources = (kind: string) =>
+        process.getActiveResourcesInfo().filter((r) => r === kind).length;
+      const url = transport === "tcp" ? tcpUrl : wsUrl;
+      const baselineTimeouts = countResources("Timeout");
+      const baselineSockets = countResources("TCPSocketWrap");
+
+      let clientRef: Client | undefined;
+      {
+        await using client = new Client(
+          url,
+          {
+            client_id: asClientID(
+              `dispose-${transport}-${crypto.randomUUID()}`,
+            ),
+            keepalive: 1 as Seconds,
+          },
+          { reconnectTime: 100 as Milliseconds },
+        );
+        clientRef = client;
+        for await (const packet of client.readable) {
+          if (packet.type === ControlPacketType.ConnAck) {
+            await new Promise((r) => setTimeout(r, 1_100));
+            break;
+          }
+        }
+      }
+      assert(!clientRef.isConnected);
+      await new Promise((r) => setTimeout(r, 50));
+      assert(
+        countResources("Timeout") <= baselineTimeouts,
+        `expected no leaked Timeout handles after await using over ${transport}`,
+      );
+      assert(
+        countResources("TCPSocketWrap") <= baselineSockets,
+        `expected no leaked TCPSocketWrap handles after await using over ${transport}`,
+      );
+    });
+  }
 });
