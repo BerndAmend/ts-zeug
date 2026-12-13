@@ -159,9 +159,11 @@ test("WebSocketSource: sets binaryType and delivers ArrayBuffer, string, and Blo
 
   const blob = new Blob([new Uint8Array([1, 2, 3])]);
   const ab = new Uint8Array([4, 5]).buffer;
+  const u8 = new Uint8Array([6, 7]);
   ws.emitMessage(blob);
   ws.emitMessage("hello");
   ws.emitMessage(ab);
+  ws.emitMessage(u8);
   ws.emitClose();
 
   const reader = readable.getReader();
@@ -178,7 +180,11 @@ test("WebSocketSource: sets binaryType and delivers ArrayBuffer, string, and Blo
   assertEquals(Array.from(c3.value as Uint8Array), [4, 5]);
 
   const c4 = await reader.read();
-  assertEquals(c4.done, true);
+  assertEquals(c4.done, false);
+  assertEquals(Array.from(c4.value as Uint8Array), [6, 7]);
+
+  const c5 = await reader.read();
+  assertEquals(c5.done, true);
   assertEquals(ws.listenerCount(), 0);
 });
 
@@ -358,6 +364,25 @@ test("WebSocketSink: close() waits for bufferedAmount to drain before closing", 
     assertEquals(ws.closeCalls.length, 1);
     assertEquals(ws.closeCalls[0]?.code, 1000);
     assertEquals(ws.listenerCount(), 0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("WebSocketSink: close() rejects immediately if socket closes while bufferedAmount > 0", async () => {
+  vi.useFakeTimers();
+  try {
+    const ws = new MockWebSocket(WebSocket.OPEN);
+    ws.bufferedAmount = 512;
+    const writable = new WritableStream(new WebSocketSink(ws.asWebSocket()));
+
+    const closePromise = writable.close();
+    await vi.advanceTimersByTimeAsync(0);
+    ws.emitClose(false, 1006);
+
+    await assertRejects(() => closePromise, Error, "closed");
+    assertEquals(ws.listenerCount(), 0);
+    assertEquals(vi.getTimerCount(), 0);
   } finally {
     vi.useRealTimers();
   }

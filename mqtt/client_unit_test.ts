@@ -827,15 +827,17 @@ describe("MQTT Client protocol compliance", () => {
   });
 
   test("rejects invalid Server DISCONNECT (session_expiry_interval or Disconnect_with_Will_Message)", async () => {
-    for (const badDisconnect of [
-      {
-        reason_code: m.DisconnectReasonCode.Normal_disconnection,
-        properties: { session_expiry_interval: 10 as m.Seconds },
-      },
-      {
-        reason_code: m.DisconnectReasonCode.Disconnect_with_Will_Message,
-      },
-    ]) {
+    for (
+      const badDisconnect of [
+        {
+          reason_code: m.DisconnectReasonCode.Normal_disconnection,
+          properties: { session_expiry_interval: 10 as m.Seconds },
+        },
+        {
+          reason_code: m.DisconnectReasonCode.Disconnect_with_Will_Message,
+        },
+      ]
+    ) {
       const broker = installMockWebSocketStream();
       await using client = new m.Client(
         "ws://broker.invalid",
@@ -1225,20 +1227,109 @@ describe("MQTT Client protocol compliance", () => {
     await client.close();
   });
 
-  test("Keep-Alive reports Error when PINGREQ write fails due to full write queue", async () => {
+  test("Keep-Alive bypasses publish queue limit and reports Error on transport write failure", async () => {
     vi.useFakeTimers();
-    const holdWrite = Promise.withResolvers<undefined>();
-    let blockNextWrite = false;
-    installMockWebSocketStream({
-      onPacket(packet) {
-        if (blockNextWrite && packet.type === m.ControlPacketType.Publish) {
-          return holdWrite.promise;
-        }
-      },
-    });
-    const client = new m.Client(
+
+    // 1. PINGREQ bypasses the 16 MiB publish queue cap so publish pressure does not kill the connection;
+    //    meanwhile a single oversized publish exceeding 16 MiB is rejected immediately.
+    {
+      const holdWrite = Promise.withResolvers<undefined>();
+      let blockNextWrite = false;
+      const broker = installMockWebSocketStream({
+        onPacket(packet, ctx) {
+          if (blockNextWrite && packet.type === m.ControlPacketType.Publish) {
+            return holdWrite.promise;
+          }
+          if (packet.type === m.ControlPacketType.PingReq) {
+            ctx.send(Uint8Array.of(0xd0, 0x00)); // PINGRESP
+          }
+        },
+      });
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 2 as m.Seconds },
+        { reconnectTime: null },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+
+      // First packet exceeding 16 MiB is rejected even when queue is empty
+      await assertRejects(
+        () =>
+          client.publish({
+            topic: m.asTopic("too-big"),
+            payload: new Uint8Array(16 * 1024 * 1024 + 1),
+          }),
+        Error,
+        "exceeded its limit",
+      );
+
+      blockNextWrite = true;
+      const activePub = client.publish({
+        topic: m.asTopic("fill"),
+        payload: new Uint8Array(1024),
+      });
+      void activePub.catch(() => undefined);
+      await Promise.resolve();
+      const fillPub = client.publish({
+        topic: m.asTopic("fill"),
+        payload: new Uint8Array(16 * 1024 * 1024 - 2048),
+      });
+      void fillPub.catch(() => undefined);
+
+      // PINGREQ is queued without failing even though publish queue is near cap.
+      await vi.advanceTimersByTimeAsync(2_000);
+      assert(client.isConnected);
+      holdWrite.resolve(undefined);
+      await vi.advanceTimersByTimeAsync(200);
+      assert(
+        broker.sent.some((p) => p.type === m.ControlPacketType.PingReq),
+        "expected PINGREQ to be flushed once transport unblocks",
+      );
+      reader.releaseLock();
+      await client.close();
+    }
+
+    // 2. Transport write failure on PINGREQ reports Error and closes connection
+    {
+      installMockWebSocketStream({
+        onPacket(packet) {
+          if (packet.type === m.ControlPacketType.PingReq) {
+            return Promise.reject(new Error("transport broken"));
+          }
+        },
+      });
+      const client = new m.Client(
+        "ws://broker.invalid",
+        { keepalive: 1 as m.Seconds },
+        { reconnectTime: null },
+      );
+      const reader = client.readable.getReader();
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.ControlPacketType.ConnAck,
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      assertEquals((await reader.read()).value?.type, m.CustomPacketType.Error);
+      assertEquals(
+        (await reader.read()).value?.type,
+        m.CustomPacketType.ConnectionClosed,
+      );
+      reader.releaseLock();
+      await client.close();
+    }
+  });
+
+  test("accepts compact server AUTH (0x00 Success, F0 00) and rejects server-only client DISCONNECT codes", async () => {
+    const broker = installMockWebSocketStream();
+    await using client = new m.Client(
       "ws://broker.invalid",
-      { keepalive: 1 as m.Seconds },
+      {
+        properties: { authentication_method: "SCRAM-SHA-256" },
+      },
       { reconnectTime: null },
     );
     const reader = client.readable.getReader();
@@ -1247,32 +1338,31 @@ describe("MQTT Client protocol compliance", () => {
       m.ControlPacketType.ConnAck,
     );
 
-    // Block transport writes and fill pending queue right up to the 16 MiB cap
-    // (1 byte type + 4 byte VBI + 6 byte topic "fill" + 1 byte properties = 12 byte header).
-    blockNextWrite = true;
-    const activePub = client.publish({
-      topic: m.asTopic("fill"),
-      payload: new Uint8Array(1024),
+    // Compact 2-byte AUTH Success (0xF0 0x00) per MQTT 5.0 §3.15.2.1
+    broker.send(Uint8Array.of(0xf0, 0x00));
+    const authPacket = (await reader.read()).value;
+    assertEquals(authPacket, {
+      type: m.ControlPacketType.Auth,
     });
-    void activePub.catch(() => undefined);
-    await Promise.resolve();
-    const fillPub = client.publish({
-      topic: m.asTopic("fill"),
-      payload: new Uint8Array(16 * 1024 * 1024 - 12),
-    });
-    void fillPub.catch(() => undefined);
+    assert(client.isConnected);
 
-    // Trigger pingTimer -> pingWriter.write(PingReqMessage) exceeds 16 MiB queue limit.
-    await vi.advanceTimersByTimeAsync(1_000);
-    const ev = await reader.read();
-    assertEquals(ev.value?.type, m.CustomPacketType.Error);
-    assertEquals(
-      (await reader.read()).value?.type,
-      m.CustomPacketType.ConnectionClosed,
-    );
-    holdWrite.resolve(undefined);
+    // Server-only DISCONNECT reason codes (MQTT 5.0 Table 3-13) must be rejected on client.close()
+    for (
+      const serverOnlyCode of [
+        m.DisconnectReasonCode.Retain_not_supported,
+        m.DisconnectReasonCode.Maximum_connect_time,
+        m.DisconnectReasonCode.Subscription_Identifiers_not_supported,
+        m.DisconnectReasonCode.Wildcard_Subscriptions_not_supported,
+      ]
+    ) {
+      await assertRejects(
+        () => client.close({ reason_code: serverOnlyCode }),
+        Error,
+        "not permitted for a client",
+      );
+    }
+    assert(client.isConnected);
     reader.releaseLock();
-    await client.close();
   });
 
   test("stops immediately without reconnecting on permanent local configuration errors", async () => {
@@ -1331,13 +1421,14 @@ describe("MQTT Client protocol compliance", () => {
   });
 
   test("stops reconnecting on permanent server DISCONNECT reasons, retries on transient ones", async () => {
-    for (const reason of [
-      m.DisconnectReasonCode.Session_taken_over,
-      m.DisconnectReasonCode.Not_authorized,
-      m.DisconnectReasonCode.Administrative_action,
-      m.DisconnectReasonCode.Server_moved,
-      m.DisconnectReasonCode.Use_another_server,
-    ]) {
+    for (
+      const reason of [
+        m.DisconnectReasonCode.Session_taken_over,
+        m.DisconnectReasonCode.Not_authorized,
+        m.DisconnectReasonCode.Server_moved,
+        m.DisconnectReasonCode.Use_another_server,
+      ]
+    ) {
       const broker = installMockWebSocketStream();
       const client = new m.Client(
         "ws://broker.invalid",
@@ -1366,8 +1457,13 @@ describe("MQTT Client protocol compliance", () => {
       await client.close();
     }
 
-    // Transient Server_busy still reconnects.
-    {
+    // Transient Server_busy and Administrative_action (e.g. broker maintenance/restart) still reconnect.
+    for (
+      const transientReason of [
+        m.DisconnectReasonCode.Server_busy,
+        m.DisconnectReasonCode.Administrative_action,
+      ]
+    ) {
       const broker = installMockWebSocketStream();
       const client = new m.Client(
         "ws://broker.invalid",
@@ -1381,7 +1477,7 @@ describe("MQTT Client protocol compliance", () => {
       );
       broker.send(
         m.serializeDisconnectPacket(
-          { reason_code: m.DisconnectReasonCode.Server_busy },
+          { reason_code: transientReason },
           new m.Writer(),
         ),
       );
@@ -1466,20 +1562,22 @@ describe("MQTT Client shutdown and timer cleanup", () => {
   test("close() clears pingTimer for client keepalive and server_keep_alive", async () => {
     vi.useFakeTimers();
 
-    for (const [label, connectPacket, autoConnAck] of [
-      [
-        "client keepalive",
-        { keepalive: 30 as m.Seconds },
-        {} as m.MakeSerializePacketType<m.ConnAckPacket>,
-      ],
-      [
-        "server_keep_alive override",
-        { keepalive: 0 as m.Seconds },
-        {
-          properties: { server_keep_alive: 15 as m.Seconds },
-        } as m.MakeSerializePacketType<m.ConnAckPacket>,
-      ],
-    ] as const) {
+    for (
+      const [label, connectPacket, autoConnAck] of [
+        [
+          "client keepalive",
+          { keepalive: 30 as m.Seconds },
+          {} as m.MakeSerializePacketType<m.ConnAckPacket>,
+        ],
+        [
+          "server_keep_alive override",
+          { keepalive: 0 as m.Seconds },
+          {
+            properties: { server_keep_alive: 15 as m.Seconds },
+          } as m.MakeSerializePacketType<m.ConnAckPacket>,
+        ],
+      ] as const
+    ) {
       const broker = installMockWebSocketStream({ autoConnAck });
       const client = new m.Client("ws://broker.invalid", connectPacket, {
         reconnectTime: null,
@@ -1523,7 +1621,7 @@ describe("MQTT Client shutdown and timer cleanup", () => {
     }
   });
 
-  test("close() clears both pingTimer and pingResponseTimer while PINGREQ is in flight", async () => {
+  test("close() clears ping response timeout timer while PINGREQ is in flight", async () => {
     vi.useFakeTimers();
     const broker = installMockWebSocketStream();
     const client = new m.Client(
@@ -1537,16 +1635,16 @@ describe("MQTT Client shutdown and timer cleanup", () => {
       m.ControlPacketType.ConnAck,
     );
 
-    // Advance until PINGREQ is sent without answering PINGRESP -> both
-    // pingTimer (interval) and pingResponseTimer (timeout) are active.
+    // Advance until PINGREQ is sent without answering PINGRESP -> single ping response timeout is active.
     await vi.advanceTimersByTimeAsync(10_000);
     assert(
       broker.sent.some((p) => p.type === m.ControlPacketType.PingReq),
       "expected PINGREQ to be sent",
     );
-    assert(
-      vi.getTimerCount() >= 2,
-      "expected both pingTimer and pingResponseTimer to be active",
+    assertEquals(
+      vi.getTimerCount(),
+      1,
+      "expected single ping response timeout timer to be active",
     );
 
     await client.close();

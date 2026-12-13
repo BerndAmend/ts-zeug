@@ -310,7 +310,9 @@ function checkEncodedLength(kind: string, input: string): void {
     (input.length > 21_845 && lengthCheckEncoder.encode(input).length > 65535)
   ) {
     throw new Error(
-      `Invalid ${kind}: UTF-8 encoded length exceeds 65535 bytes input '${input.slice(0, 64)}…'`,
+      `Invalid ${kind}: UTF-8 encoded length exceeds 65535 bytes input '${
+        input.slice(0, 64)
+      }…'`,
     );
   }
 }

@@ -8,9 +8,9 @@
 import { DataReader, DataWriter } from "../helper/mod.ts";
 import {
   type AllPacket,
+  assertValidMqttString,
   asTopic,
   asTopicFilter,
-  assertValidMqttString,
   type AuthPacket,
   AuthReasonCode,
   type ConnAckPacket,
@@ -181,11 +181,6 @@ export class Writer extends DataWriter {
     }
     assertValidMqttString("string", str);
     const bytes = this.#encodeToScratch(str);
-    if (bytes.byteLength > 65535) {
-      throw new Error(
-        `UTF-8 encoded string exceeds the 65535 byte limit: ${bytes.byteLength}`,
-      );
-    }
     this.ensureBufferSize(2 + bytes.byteLength);
     this.addUint16(bytes.byteLength);
     this.addArray(bytes);
@@ -193,16 +188,9 @@ export class Writer extends DataWriter {
 
   /**
    * Encodes a string as UTF-8 without adding a length prefix.
-   *
-   * Short strings are encoded into a reusable scratch buffer. Long strings
-   * (e.g. large PUBLISH payloads) are encoded into a fresh, exactly sized
-   * buffer so the writer does not permanently retain several times the
-   * payload size.
+   * Always returns an independent `Uint8Array`.
    */
   encodeString(str: string): Uint8Array {
-    if (str.length <= 65_536) {
-      return this.#encodeToScratch(str);
-    }
     return this.#textEncoder.encode(str);
   }
 
@@ -212,7 +200,9 @@ export class Writer extends DataWriter {
    * @returns Number of bytes written
    */
   addString(str: string): number {
-    const bytes = this.encodeString(str);
+    const bytes = str.length <= 65_536
+      ? this.#encodeToScratch(str)
+      : this.#textEncoder.encode(str);
     this.addArray(bytes);
     return bytes.byteLength;
   }
@@ -412,12 +402,14 @@ export class Writer extends DataWriter {
  * Helper type to omit the packet type field, making it optional.
  * @template T - The packet type
  */
-export type OmitPacketType<T extends { type: ControlPacketType }> = Omit<
-  T,
-  "type"
-> & {
-  type?: T["type"];
-};
+export type OmitPacketType<T extends { type: ControlPacketType }> =
+  & Omit<
+    T,
+    "type"
+  >
+  & {
+    type?: T["type"];
+  };
 
 /**
  * Makes a packet type readonly with an optional type field.
@@ -442,8 +434,7 @@ export function serializeConnectPacket(
   const willQos = packet.will?.qos ?? QoS.At_most_once_delivery;
   checkInteger("Will QoS", willQos, 0, 2);
 
-  const connectFlags =
-    (packet.username !== undefined ? 0b1000_0000 : 0) |
+  const connectFlags = (packet.username !== undefined ? 0b1000_0000 : 0) |
     (packet.password !== undefined ? 0b0100_0000 : 0) |
     (packet.will?.retain ? 0b0010_0000 : 0) |
     (willQos << 3) |
@@ -620,8 +611,7 @@ export function serializeConnAckPacket(
   const connectReason = packet.connect_reason_code ?? ConnectReasonCode.Success;
   checkReasonCode("CONNACK", connectReason, ConnectReasonCode);
   // [MQTT-3.2.2-2] Session Present must be 0 for a non-success reason code.
-  const sessionPresent =
-    connectReason === ConnectReasonCode.Success &&
+  const sessionPresent = connectReason === ConnectReasonCode.Success &&
     (packet.session_present ?? false);
   w.addUint8(sessionPresent ? 1 : 0);
   w.addUint8(connectReason);
@@ -743,8 +733,8 @@ export function serializePublishPacket(
   checkInteger("QoS", qos, 0, 2);
 
   const effectiveTopic = overrides?.topic ?? packet.topic;
-  const effectiveAlias =
-    overrides?.topic_alias ?? packet.properties?.topic_alias;
+  const effectiveAlias = overrides?.topic_alias ??
+    packet.properties?.topic_alias;
   if (effectiveTopic === "") {
     if (effectiveAlias === undefined) {
       throw new Error(
@@ -826,9 +816,6 @@ export function serializePublishPacket(
 
       const alias = overrides?.topic_alias ?? p?.topic_alias;
       if (alias !== undefined) {
-        if (alias === 0) {
-          throw new Error("Topic Alias must not be 0");
-        }
         checkInteger("topic_alias", alias, 1, 65535);
         tw.addUint8(Property.Topic_Alias);
         tw.addUint16(alias);
@@ -842,8 +829,8 @@ export function serializePublishPacket(
   if (qos === QoS.At_most_once_delivery && packet.dup) {
     throw new Error("DUP must not be set when QoS is 0");
   }
-  const flags =
-    (packet.dup ? 0b1000 : 0) | (qos << 1) | (packet.retain ? 0b0001 : 0);
+  const flags = (packet.dup ? 0b1000 : 0) | (qos << 1) |
+    (packet.retain ? 0b0001 : 0);
 
   if (packet.payload === undefined) {
     return w.finalizeMessage(ControlPacketType.Publish, flags);
@@ -863,10 +850,9 @@ export function serializePublishPacket(
       bytes,
     );
   }
-  const payload =
-    packet.payload instanceof DataReader
-      ? packet.payload.asUint8Array()
-      : packet.payload;
+  const payload = packet.payload instanceof DataReader
+    ? packet.payload.asUint8Array()
+    : packet.payload;
   if (payload.byteLength < 256) {
     // For small payloads the single copy from the writer buffer is faster.
     w.addArray(payload);
@@ -1001,9 +987,6 @@ export function serializeSubscribePacket(
 
   w.addProperties(packet.properties, (tw: Writer, p) => {
     if (p?.subscription_identifier !== undefined) {
-      if (p.subscription_identifier <= 0) {
-        throw new Error("Subscription Identifier must be greater than 0");
-      }
       checkInteger(
         "subscription_identifier",
         p.subscription_identifier,
@@ -1026,12 +1009,10 @@ export function serializeSubscribePacket(
     }
     const subQos = s.qos ?? QoS.At_most_once_delivery;
     checkInteger("QoS", subQos, 0, 2);
-    const retainHandling =
-      s.retain_handling ??
+    const retainHandling = s.retain_handling ??
       RetainHandling.Send_retained_messages_at_the_time_of_the_subscribe;
     checkInteger("retain handling", retainHandling, 0, 2);
-    const flag =
-      subQos |
+    const flag = subQos |
       (s.no_local ? 0b100 : 0) |
       (s.retain_as_published ? 0b1000 : 0) |
       (retainHandling << 4);
@@ -1157,8 +1138,8 @@ export function serializeDisconnectPacket(
   w: Writer,
 ): Uint8Array {
   w.beginMessage();
-  const reason_code =
-    packet.reason_code ?? DisconnectReasonCode.Normal_disconnection;
+  const reason_code = packet.reason_code ??
+    DisconnectReasonCode.Normal_disconnection;
   checkReasonCode("DISCONNECT", reason_code, DisconnectReasonCode);
   if (
     reason_code === DisconnectReasonCode.Normal_disconnection &&
@@ -1293,7 +1274,9 @@ export function serialize(packet: AllPacket, w: Writer): Uint8Array {
       return serializeAuthPacket(packet, w);
     default:
       throw new Error(
-        `Cannot serialize unknown control packet type ${String((packet as { type: unknown }).type)}`,
+        `Cannot serialize unknown control packet type ${
+          String((packet as { type: unknown }).type)
+        }`,
       );
   }
 }

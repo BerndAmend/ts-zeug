@@ -11,8 +11,8 @@ import {
   DataWriter,
   IncompleteDataError,
   intoUint8Array,
-  isSharedArrayBuffer,
 } from "../helper/mod.ts";
+import { isArrayBuffer, isSharedArrayBuffer } from "../helper/internal.ts";
 
 const Formats = {
   positive_fixint_start: 0x00,
@@ -90,10 +90,10 @@ export type SerializeOptions = {
    */
   transferTypedArraysAsBinary?: boolean;
   /**
-   * Encode non-integer numbers (and `-0`) as 32-bit floats (`float 32`)
-   * instead of 64-bit floats (`float 64`). Safe integers are encoded as
-   * MessagePack integers, and integers outside the safe integer range use
-   * `float 64` to avoid precision loss (default: false).
+   * Encode non-integer numbers as 32-bit floats (`float 32`) instead of
+   * 64-bit floats (`float 64`). Safe integers are encoded as MessagePack
+   * integers, and integers outside the safe integer range use `float 64` to
+   * avoid precision loss (default: false).
    */
   serializeNumbersAsFloats?: boolean;
 };
@@ -294,11 +294,11 @@ export class Serializer {
 
   /**
    * Adds a 32-bit float (`float 32`) to the buffer.
-   * Safe integers (except `-0`) are serialized as integers for efficiency.
+   * Safe integers are serialized as integers for efficiency.
    * @param num - The number to serialize
    */
   addFloat32(num: number): void {
-    if (Number.isSafeInteger(num) && !Object.is(num, -0)) {
+    if (Number.isSafeInteger(num)) {
       this.addInt(num);
       return;
     }
@@ -308,11 +308,11 @@ export class Serializer {
 
   /**
    * Adds a 64-bit float (`float 64`) to the buffer.
-   * Safe integers (except `-0`) are serialized as integers for efficiency.
+   * Safe integers are serialized as integers for efficiency.
    * @param num - The number to serialize
    */
   addFloat64(num: number): void {
-    if (Number.isSafeInteger(num) && !Object.is(num, -0)) {
+    if (Number.isSafeInteger(num)) {
       this.addInt(num);
       return;
     }
@@ -326,26 +326,7 @@ export class Serializer {
    * @throws If string length exceeds MessagePack limit (2^32 - 1 bytes)
    */
   addString(str: string) {
-    let encoded: Uint8Array;
-    if (str.length <= 65_536) {
-      // Reuse a scratch buffer for short strings to avoid allocating a
-      // temporary Uint8Array per call. Long strings allocate an exact-sized
-      // buffer so the serializer does not permanently retain megabytes.
-      const maxLength = str.length * 3;
-      if (this.#stringScratch.length < maxLength) {
-        this.#stringScratch = new Uint8Array(maxLength);
-      }
-      const { read, written } = Serializer.#textEncoder.encodeInto(
-        str,
-        this.#stringScratch,
-      );
-      if (read !== str.length) {
-        throw new Error("Couldn't encode the entire string");
-      }
-      encoded = this.#stringScratch.subarray(0, written);
-    } else {
-      encoded = Serializer.#textEncoder.encode(str);
-    }
+    const encoded = Serializer.#textEncoder.encode(str);
     const written = encoded.byteLength;
     if (written > Length.bit_32) {
       throw new Error(`string length exceeds the limit of msgpack: ${written}`);
@@ -556,45 +537,34 @@ export class Serializer {
 
   #add(arg: unknown, options?: SerializeOptions): void {
     switch (typeof arg) {
-      case "string": {
+      case "string":
         this.addString(arg);
         return;
-      }
       case "number":
-        if (Number.isSafeInteger(arg) && !Object.is(arg, -0)) {
-          this.addInt(arg);
-          return;
-        }
-        if (
-          options?.serializeNumbersAsFloats &&
-          (!Number.isInteger(arg) || Object.is(arg, -0))
-        ) {
+        if (options?.serializeNumbersAsFloats && !Number.isInteger(arg)) {
           this.addFloat32(arg);
-          return;
+        } else {
+          this.addFloat64(arg);
         }
-        this.addFloat64(arg);
         return;
-      case "bigint": {
+      case "bigint":
         this.addBigInt(arg);
         return;
-      }
-      case "boolean": {
+      case "boolean":
         this.addBoolean(arg);
         return;
-      }
       case "symbol":
         throw new Error("Cannot serialize symbol");
-      case "undefined": {
+      case "undefined":
         this.addNil();
         return;
-      }
-      case "object":
+      case "object": {
         if (arg === null) {
           this.addNil();
           return;
         }
         if (
-          arg instanceof ArrayBuffer ||
+          isArrayBuffer(arg) ||
           isSharedArrayBuffer(arg) ||
           arg instanceof Uint8Array ||
           arg instanceof DataView ||
@@ -605,6 +575,26 @@ export class Serializer {
         }
         if (arg instanceof Date) {
           this.addDate(arg);
+          return;
+        }
+        if (
+          arg instanceof Int8Array ||
+          arg instanceof Uint8ClampedArray ||
+          arg instanceof Int16Array ||
+          arg instanceof Uint16Array ||
+          arg instanceof Int32Array ||
+          arg instanceof Uint32Array ||
+          arg instanceof BigInt64Array ||
+          arg instanceof BigUint64Array ||
+          (typeof Float16Array !== "undefined" &&
+            arg instanceof Float16Array) ||
+          arg instanceof Float32Array ||
+          arg instanceof Float64Array
+        ) {
+          this.addArrayHeader(arg.length);
+          for (const o of arg) {
+            this.#add(o, options);
+          }
           return;
         }
         if (
@@ -619,26 +609,13 @@ export class Serializer {
             `Cannot serialize ${Object.prototype.toString.call(arg)}`,
           );
         }
-        if (this.#seen.has(arg)) {
+        const seen = (this.#seen ??= new Set<object>());
+        if (seen.has(arg)) {
           throw new Error("Cannot serialize a cyclic structure");
         }
-        this.#seen.add(arg);
+        seen.add(arg);
         try {
-          if (
-            Array.isArray(arg) ||
-            arg instanceof Int8Array ||
-            arg instanceof Uint8ClampedArray ||
-            arg instanceof Int16Array ||
-            arg instanceof Uint16Array ||
-            arg instanceof Int32Array ||
-            arg instanceof Uint32Array ||
-            arg instanceof BigInt64Array ||
-            arg instanceof BigUint64Array ||
-            (typeof Float16Array !== "undefined" &&
-              arg instanceof Float16Array) ||
-            arg instanceof Float32Array ||
-            arg instanceof Float64Array
-          ) {
+          if (Array.isArray(arg)) {
             this.addArrayHeader(arg.length);
             for (const o of arg) {
               this.#add(o, options);
@@ -660,18 +637,17 @@ export class Serializer {
             }
             return;
           }
-          {
-            const entries = Object.entries(arg);
-            this.addMapHeader(entries.length);
-            for (const [k, v] of entries) {
-              this.#add(k, options);
-              this.#add(v, options);
-            }
+          const entries = Object.entries(arg);
+          this.addMapHeader(entries.length);
+          for (const [k, v] of entries) {
+            this.#add(k, options);
+            this.#add(v, options);
           }
         } finally {
-          this.#seen.delete(arg);
+          seen.delete(arg);
         }
         return;
+      }
       case "function":
         throw new Error("Cannot serialize function");
     }
@@ -683,8 +659,7 @@ export class Serializer {
 
   #writer: DataWriter;
   static #textEncoder = /* @__PURE__ */ new TextEncoder();
-  #stringScratch = new Uint8Array(0);
-  #seen = new Set<object>();
+  #seen?: Set<object>;
 }
 
 /**
@@ -818,18 +793,13 @@ export function deserialize(
   const reader = isStreamReader ? buffer : new DataReader(buffer);
 
   let depth = 0;
-  const withDepth = <T>(fn: () => T): T => {
+  const enterContainer = () => {
     if (depth >= maxDepth) {
       throw new Error(
         `MessagePack nesting exceeds the maximum depth of ${maxDepth}`,
       );
     }
     depth++;
-    try {
-      return fn();
-    } finally {
-      depth--;
-    }
   };
 
   const pos = reader.pos;
@@ -855,13 +825,13 @@ export function deserialize(
           `array length ${length} exceeds the remaining ${reader.remainingSize} bytes`,
         );
       }
-      return withDepth(() => {
-        const r: unknown[] = new Array<unknown>(length);
-        for (let i = 0; i < length; ++i) {
-          r[i] = next();
-        }
-        return r;
-      });
+      enterContainer();
+      const r: unknown[] = new Array<unknown>(length);
+      for (let i = 0; i < length; ++i) {
+        r[i] = next();
+      }
+      depth--;
+      return r;
     };
     const handleMap = (length: number) => {
       // Every key and value needs at least one byte.
@@ -870,41 +840,44 @@ export function deserialize(
           `map length ${length} exceeds the remaining ${reader.remainingSize} bytes`,
         );
       }
-      return withDepth(() => {
-        if (mapMode === "map") {
-          const result = new Map<unknown, unknown>();
-          for (let i = 0; i < length; ++i) {
-            result.set(next(), next());
-          }
-          return result;
-        }
-        if (mapMode === "object") {
-          const result: Record<string | number, unknown> = {};
-          for (let i = 0; i < length; ++i) {
-            const key = next();
-            if (typeof key !== "string" && typeof key !== "number") {
-              throw new Error(
-                `map key must be string or number, got ${typeof key}`,
-              );
-            }
-            const value = next();
-            setMapObjectProperty(result, key, value);
-          }
-          return result;
-        }
-        const entries: [unknown, unknown][] = [];
+      enterContainer();
+      if (mapMode === "map") {
+        const result = new Map<unknown, unknown>();
         for (let i = 0; i < length; ++i) {
-          entries.push([next(), next()]);
+          result.set(next(), next());
         }
+        depth--;
+        return result;
+      }
+      if (mapMode === "object") {
         const result: Record<string | number, unknown> = {};
-        for (const [key, value] of entries) {
+        for (let i = 0; i < length; ++i) {
+          const key = next();
           if (typeof key !== "string" && typeof key !== "number") {
-            return new Map(entries);
+            throw new Error(
+              `map key must be string or number, got ${typeof key}`,
+            );
           }
+          const value = next();
           setMapObjectProperty(result, key, value);
         }
+        depth--;
         return result;
-      });
+      }
+      const entries: [unknown, unknown][] = [];
+      for (let i = 0; i < length; ++i) {
+        entries.push([next(), next()]);
+      }
+      const result: Record<string | number, unknown> = {};
+      for (const [key, value] of entries) {
+        if (typeof key !== "string" && typeof key !== "number") {
+          depth--;
+          return new Map(entries);
+        }
+        setMapObjectProperty(result, key, value);
+      }
+      depth--;
+      return result;
     };
 
     const next = () => {
@@ -1060,10 +1033,9 @@ class MessageFramer {
 
   /** Consumes input up to the end of one value or the end of this chunk. */
   read(chunk: Uint8Array, start: number): number {
-    const limit =
-      this.#maxSize === 0
-        ? chunk.length
-        : Math.min(chunk.length, start + this.#maxSize - this.#size);
+    const limit = this.#maxSize === 0
+      ? chunk.length
+      : Math.min(chunk.length, start + this.#maxSize - this.#size);
     let offset = start;
     while (offset < limit && !this.complete) {
       if (this.#payloadBytes > 0) {
@@ -1148,8 +1120,9 @@ class MessageFramer {
     if (
       format <= Formats.positive_fixint_end ||
       format >= Formats.negative_fixint_start
-    )
+    ) {
       return;
+    }
     if (format <= Formats.fixmap_end) {
       this.#container(2 * (format & 0x0f));
       return;
@@ -1324,10 +1297,11 @@ export class DeserializerStream extends TransformStream<Uint8Array, unknown> {
         }
       },
       flush() {
-        if (partial)
+        if (partial) {
           throw new Error(
             "Incomplete MessagePack message at the end of the stream",
           );
+        }
       },
     });
   }

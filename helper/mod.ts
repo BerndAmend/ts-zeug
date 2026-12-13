@@ -6,6 +6,12 @@
  * @copyright 2023-2026 Bernd Amend
  */
 export * from "./websocket.ts";
+import {
+  abortReason,
+  isArrayBuffer,
+  isSharedArrayBuffer,
+  toError,
+} from "./internal.ts";
 
 /**
  * Error thrown by {@link deadline} when the timeout expires.
@@ -16,24 +22,6 @@ export class DeadlineError extends DOMException {
   constructor(message = "Deadline exceeded") {
     super(message, "TimeoutError");
   }
-}
-
-function toError(value: unknown): Error {
-  if (Error.isError(value)) return value;
-  try {
-    return new Error(String(value), { cause: value });
-  } catch {
-    return new Error("Promise rejected with a non-Error value", {
-      cause: value,
-    });
-  }
-}
-
-function abortReason(signal?: AbortSignal): Error {
-  const reason: unknown = signal?.reason;
-  return reason !== undefined
-    ? toError(reason)
-    : new DOMException("Aborted", "AbortError");
 }
 
 /**
@@ -117,56 +105,29 @@ export function deadline<T>(
     void promise.catch(() => undefined);
     return Promise.reject(new DeadlineError());
   }
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let remaining = ms;
-
-    const cleanup = () => {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(abortReason(signal));
-    };
-    const armTimer = () => {
-      if (!Number.isFinite(remaining)) return;
-      const chunk = Math.min(remaining, 0x7fff_ffff);
-      remaining -= chunk;
-      timer = setTimeout(() => {
-        if (settled) return;
-        if (remaining > 0) {
-          armTimer();
-          return;
-        }
-        settled = true;
-        cleanup();
-        reject(new DeadlineError());
-      }, chunk);
-    };
-
-    armTimer();
-    signal?.addEventListener("abort", onAbort, { once: true });
+  const timerAbort = new AbortController();
+  const combined = signal
+    ? AbortSignal.any([signal, timerAbort.signal])
+    : timerAbort.signal;
+  const timeout = delay(ms, { signal: combined }).then(
+    () => {
+      throw new DeadlineError();
+    },
+    (error: unknown) => {
+      if (timerAbort.signal.aborted) return undefined as never;
+      throw toError(error);
+    },
+  );
+  return Promise.race([
     promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(value);
-      },
+      (value) => value,
       (error: unknown) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(toError(error));
+        throw toError(error);
       },
-    );
+    ),
+    timeout,
+  ]).finally(() => {
+    timerAbort.abort();
   });
 }
 
@@ -255,24 +216,6 @@ export type Brand<B> = { [__brand]: B };
  */
 export type Branded<T, B> = T & Brand<B>;
 
-function isArrayBuffer(value: unknown): value is ArrayBuffer {
-  return (
-    value instanceof ArrayBuffer ||
-    Object.prototype.toString.call(value) === "[object ArrayBuffer]"
-  );
-}
-
-/** `SharedArrayBuffer` is absent outside cross-origin-isolated browsers. */
-export function isSharedArrayBuffer(
-  value: unknown,
-): value is SharedArrayBuffer {
-  return (
-    (typeof SharedArrayBuffer !== "undefined" &&
-      value instanceof SharedArrayBuffer) ||
-    Object.prototype.toString.call(value) === "[object SharedArrayBuffer]"
-  );
-}
-
 /**
  * Converts various buffer types to a Uint8Array.
  * For ArrayBufferView, this returns a view with the same underlying buffer.
@@ -318,10 +261,10 @@ export function nanoid(t = 21): NanoID {
         ((value &= 63) < 36
           ? value.toString(36)
           : value < 62
-            ? (value - 26).toString(36).toUpperCase()
-            : value > 62
-              ? "-"
-              : "_"),
+          ? (value - 26).toString(36).toUpperCase()
+          : value > 62
+          ? "-"
+          : "_"),
       "",
     ) as NanoID;
 }
@@ -366,9 +309,8 @@ export class DataReader {
   ) {
     if (
       !(buffer instanceof DataReader) &&
-      !(buffer instanceof Uint8Array) &&
-      !isArrayBuffer(buffer) &&
       !ArrayBuffer.isView(buffer) &&
+      !isArrayBuffer(buffer) &&
       !isSharedArrayBuffer(buffer)
     ) {
       throw new TypeError("DataReader requires a binary buffer");
@@ -377,7 +319,9 @@ export class DataReader {
     byteOffset ??= 0;
 
     if (!Number.isInteger(byteOffset) || byteOffset < 0) {
-      throw new Error("byteOffset and byteLength must be non-negative");
+      throw new Error(
+        "byteOffset and byteLength must be non-negative integers",
+      );
     }
     if (byteOffset > buffer.byteLength) {
       throw new Error(
@@ -386,7 +330,9 @@ export class DataReader {
     }
     byteLength ??= buffer.byteLength - byteOffset;
     if (!Number.isInteger(byteLength) || byteLength < 0) {
-      throw new Error("byteOffset and byteLength must be non-negative");
+      throw new Error(
+        "byteOffset and byteLength must be non-negative integers",
+      );
     }
     if (byteOffset + byteLength > buffer.byteLength) {
       throw new Error(
@@ -717,7 +663,10 @@ export class DataWriter {
    * @param end - End offset (default: current position)
    */
   getBufferView(begin?: number, end?: number): Uint8Array {
-    return this.bytes.subarray(0, this.pos).subarray(begin, end);
+    const view = this.bytes.subarray(0, this.pos);
+    return begin === undefined && end === undefined
+      ? view
+      : view.subarray(begin, end);
   }
 
   /**

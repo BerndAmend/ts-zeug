@@ -11,27 +11,19 @@
 // pulls in the Node.js built-ins (important for browser bundles).
 import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
+import { abortReason, toError } from "./internal.ts";
 
 export type NodeLowLevelConnection = {
   readable: ReadableStream<Uint8Array>;
   writable: WritableStream<Uint8Array | string>;
 };
 
-function abortReason(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason;
-  if (Error.isError(reason)) return reason;
-  if (reason === undefined) return new DOMException("Aborted", "AbortError");
-  return new Error("The connection attempt was aborted", {
-    cause: reason,
-  });
-}
-
 function guardDestroyedSocketError(socket: Socket | TLSSocket): void {
-  if (socket.closed || socket.listenerCount("error") > 0) return;
+  if (socket.closed) return;
   const noop = () => {
     // Absorb queued errors emitted during socket teardown.
   };
-  socket.once("error", noop);
+  socket.on("error", noop);
   socket.once("close", () => {
     socket.off("error", noop);
   });
@@ -46,8 +38,9 @@ function waitForConnection(
   event: "connect" | "secureConnect",
   signal?: AbortSignal,
 ): Promise<NodeLowLevelConnection> {
-  const { promise, resolve, reject } =
-    Promise.withResolvers<NodeLowLevelConnection>();
+  const { promise, resolve, reject } = Promise.withResolvers<
+    NodeLowLevelConnection
+  >();
   let settled = false;
 
   const cleanup = () => {
@@ -68,15 +61,13 @@ function waitForConnection(
     cleanup();
     // Attach a no-op error listener before destroy() so any error queued on
     // nextTick cannot crash the process as an unhandled 'error' event.
-    socket.on("error", () => {
-      // ignore
-    });
+    guardDestroyedSocketError(socket);
     try {
       socket.destroy();
     } catch {
       // ignore
     }
-    reject(Error.isError(error) ? error : new Error(String(error)));
+    reject(toError(error));
   };
   const onAbort = () => {
     if (signal !== undefined) fail(abortReason(signal));
@@ -87,11 +78,6 @@ function waitForConnection(
   const onClose = () => {
     fail(new Error("Connection closed before it was established"));
   };
-
-  if (signal?.aborted) {
-    fail(abortReason(signal));
-    return promise;
-  }
 
   socket.once(event, succeed);
   socket.once("error", onError);
@@ -297,16 +283,18 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
     },
     write(chunk: Uint8Array | string) {
       if (socket.destroyed) {
-        return Promise.reject(new Error("The socket was closed"));
+        return Promise.reject(
+          socket.errored ?? new Error("The socket was closed"),
+        );
       }
       return new Promise((resolve, reject) => {
         try {
           socket.write(chunk, (err) => {
-            if (err) reject(Error.isError(err) ? err : new Error(String(err)));
+            if (err) reject(toError(err));
             else resolve();
           });
         } catch (e: unknown) {
-          reject(Error.isError(e) ? e : new Error(String(e)));
+          reject(toError(e));
         }
       });
     },

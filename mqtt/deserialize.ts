@@ -8,22 +8,22 @@
 import type { DataReader } from "../helper/mod.ts";
 import {
   type AllPacket,
-  ConnectReasonCode,
   type AllProperties,
   asTopic,
   asTopicFilter,
   type AuthPacket,
-  ControlPacketType,
-  PayloadFormatIndicator,
   AuthReasonCode,
   type ClientID,
   type ConnAckPacket,
   type ConnectPacket,
+  ConnectReasonCode,
+  ControlPacketType,
   type DisconnectPacket,
   DisconnectReasonCode,
   type FixedHeader,
   MqttProtocolError,
   type PacketIdentifier,
+  PayloadFormatIndicator,
   Property,
   type PubAckPacket,
   PubAckReasonCode,
@@ -125,15 +125,19 @@ export enum PublishDeserializeOptions {
   Uint8Array,
 }
 
-/**
- * Called during deserialization to resolve a topic alias to the actual topic
- * string. Returns undefined if the alias is unknown, in which case the topic
- * remains empty.
- */
-export type TopicAliasResolver = (topicAlias: number) => Topic | undefined;
+const QOS_VALUES: readonly [QoS, QoS, QoS, QoS] = [
+  QoS.At_most_once_delivery,
+  QoS.At_least_once_delivery,
+  QoS.Exactly_once_delivery,
+  QoS.Reserved,
+];
+
+function decodeQoS(twoBitValue: number): QoS {
+  // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- 2-bit mask guarantees 0..3.
+  return QOS_VALUES[twoBitValue & 0b11]!;
+}
 
 /**
-
  * 2.1.1 Reads the MQTT fixed header from a reader.
  * @param reader - The data reader
  * @returns The parsed fixed header, or undefined if incomplete
@@ -174,12 +178,6 @@ function readUTF8String(reader: DataReader): string {
   return str;
 }
 
-/** Strict UTF-8 decoder used to validate PUBLISH payloads and passwords. */
-const strictUTF8Decoder = /* @__PURE__ */ new TextDecoder("utf-8", {
-  fatal: true,
-  ignoreBOM: true,
-});
-
 /**
  * Reads the CONNECT password field. MQTT defines it as Binary Data; valid
  * UTF-8 without NUL bytes is returned as a string (unless `options` requests
@@ -190,28 +188,17 @@ function readPassword(
   options?: PublishDeserializeOptions,
 ): string | Uint8Array {
   const len = reader.getUint16();
+  const pos = reader.pos;
   const data = reader.getUint8Array(len);
   if (options === PublishDeserializeOptions.Uint8Array || data.includes(0)) {
     return data.slice();
   }
   try {
-    return strictUTF8Decoder.decode(data);
-  } catch {
-    return data.slice();
-  }
-}
-
-/**
- * Decodes a UTF-8 string and throws when the bytes are not valid UTF-8. On
- * failure the reader position is restored so the caller can fall back.
- */
-function readStrictUTF8String(reader: DataReader, byteLength: number): string {
-  const pos = reader.pos;
-  try {
-    return strictUTF8Decoder.decode(reader.getUint8Array(byteLength));
-  } catch (e) {
     reader.pos = pos;
-    throw e;
+    return reader.getUTF8String(len);
+  } catch {
+    reader.pos = pos + len;
+    return data.slice();
   }
 }
 
@@ -405,10 +392,9 @@ function readProperties(
         if (value !== 0 && value !== 1) {
           throw new Error(`Invalid Payload Format Indicator: ${value}`);
         }
-        ret.payload_format_indicator =
-          value === 0
-            ? PayloadFormatIndicator.Binary
-            : PayloadFormatIndicator.UTF8;
+        ret.payload_format_indicator = value === 0
+          ? PayloadFormatIndicator.Binary
+          : PayloadFormatIndicator.UTF8;
         break;
       }
       case Property.Message_Expiry_Interval:
@@ -570,13 +556,12 @@ function readProperties(
         ret.shared_subscription_available = value !== 0;
         break;
       }
-      default:
-        // MQTT 5.0 properties carry no encoding discriminator: the value format
-        // is implicit in the identifier, so an unknown identifier cannot be safely
-        // skipped (its value length is unknown). Reject it as a protocol error.
+      default: {
+        const unhandled: never = id;
         throw new Error(
-          `Unknown property identifier: 0x${idValue.toString(16)}`,
+          `Unknown property identifier: 0x${Number(unhandled).toString(16)}`,
         );
+      }
     }
   }
   return ret;
@@ -626,11 +611,7 @@ function deserializeConnectPacket(
   const usernameFlag = (connectFlags & 0b1000_0000) !== 0;
   const passwordFlag = (connectFlags & 0b0100_0000) !== 0;
   const willRetainFlag = (connectFlags & 0b0010_0000) !== 0;
-  const willQoSValue = (connectFlags & 0b0001_1000) >> 3;
-  const willQoS = enumValue(QoS, willQoSValue);
-  if (willQoS === undefined) {
-    throw new Error(`Invalid Will QoS: ${willQoSValue}`);
-  }
+  const willQoS = decodeQoS(connectFlags >> 3);
   const willFlag = (connectFlags & 0b0000_0100) !== 0;
   ret.clean_start = (connectFlags & 0b0000_0010) !== 0;
 
@@ -674,7 +655,7 @@ function deserializeConnectPacket(
     let payload: string | Uint8Array | DataReader;
     if (willProps?.payload_format_indicator === PayloadFormatIndicator.UTF8) {
       const len = r.getUint16();
-      payload = readStrictUTF8String(r, len);
+      payload = r.getUTF8String(len);
     } else {
       payload = readBinaryData(r);
     }
@@ -765,14 +746,9 @@ function deserializePublishPacket(
   fixedHeader: FixedHeader,
   r: DataReader,
   options?: PublishDeserializeOptions,
-  resolveTopicAlias?: TopicAliasResolver,
 ): PublishPacket {
   const topicRaw = readUTF8String(r);
-  const qosValue = (fixedHeader.flags >> 1) & 0b11;
-  const qos = enumValue(QoS, qosValue);
-  if (qos === undefined) {
-    throw new Error(`Invalid QoS (${qosValue}) in PUBLISH packet`);
-  }
+  const qos = decodeQoS(fixedHeader.flags >> 1);
 
   if (qos === QoS.Reserved) {
     throw new Error("Invalid QoS (3) in PUBLISH packet");
@@ -793,20 +769,12 @@ function deserializePublishPacket(
     );
   }
 
-  // [MQTT-3.3.2-8] A Topic Alias of 0 is not permitted.
-  if (props?.topic_alias === 0) {
-    throw new MqttProtocolError(
-      DisconnectReasonCode.Topic_Alias_invalid,
-      "Invalid Topic Alias: must not be 0",
-    );
-  }
-
   // [MQTT-3.3.2-2] Topic Name must be non-empty unless a Topic Alias is set.
   let topic: Topic;
   if (topicRaw !== "") {
     topic = asTopic(topicRaw);
   } else if (props?.topic_alias !== undefined) {
-    topic = resolveTopicAlias?.(props.topic_alias) ?? ("" as Topic);
+    topic = "" as Topic;
   } else {
     throw new MqttProtocolError(
       DisconnectReasonCode.Protocol_Error,
@@ -842,7 +810,7 @@ function deserializePublishPacket(
       case PublishDeserializeOptions.PayloadFormatIndicator:
         if (props?.payload_format_indicator === PayloadFormatIndicator.UTF8) {
           try {
-            ret.payload = readStrictUTF8String(r, remainingSize);
+            ret.payload = r.getUTF8String(remainingSize);
           } catch {
             ret.payload = r.getDataReader(remainingSize);
           }
@@ -852,7 +820,7 @@ function deserializePublishPacket(
         break;
       case PublishDeserializeOptions.UTF8String:
         try {
-          ret.payload = readStrictUTF8String(r, remainingSize);
+          ret.payload = r.getUTF8String(remainingSize);
         } catch {
           ret.payload = r.getDataReader(remainingSize);
         }
@@ -1031,8 +999,8 @@ function deserializeSubscribePacket(
   }
 
   while (r.hasMoreData) {
-    // Filter validity is a broker decision: an invalid filter must get a
-    // SUBACK reason code, not a connection teardown. The server validates it.
+    // Per MQTT 5.0 §3.8.3, an invalid topic filter is reported via a SUBACK
+    // reason code (0x8F Topic Filter invalid), not a wire parse error.
     const topicFilter = readUTF8String(r) as TopicFilter;
     const flags = r.getUint8();
     const subscription: {
@@ -1043,20 +1011,26 @@ function deserializeSubscribePacket(
       retain_handling?: RetainHandling; // defaults to Send_retained_messages_at_the_time_of_the_subscribe
       retain_as_published?: boolean;
     } = { topic: topicFilter };
-    const qosValue = flags & 0b11;
-    const qos = enumValue(QoS, qosValue);
+    const qos = decodeQoS(flags);
     // 3.8.3.1 Reserved bits 6-7 MUST be 0, QoS MUST NOT be 3 and Retain
     // Handling MUST NOT be 3.
     if ((flags & 0b1100_0000) !== 0) {
-      throw new Error("Invalid Subscribe options: reserved bits must be 0");
+      throw new MqttProtocolError(
+        DisconnectReasonCode.Protocol_Error,
+        "Invalid Subscribe options: reserved bits must be 0",
+      );
     }
-    if (qos === undefined || qos === QoS.Reserved) {
-      throw new Error("Invalid Subscribe options: QoS must not be 3");
+    if (qos === QoS.Reserved) {
+      throw new MqttProtocolError(
+        DisconnectReasonCode.Protocol_Error,
+        "Invalid Subscribe options: QoS must not be 3",
+      );
     }
     const retainHandlingValue = (flags >> 4) & 0b11;
     const retain_handling = enumValue(RetainHandling, retainHandlingValue);
     if (retain_handling === undefined) {
-      throw new Error(
+      throw new MqttProtocolError(
+        DisconnectReasonCode.Protocol_Error,
         "Invalid Subscribe options: Retain Handling must not be 3",
       );
     }
@@ -1080,7 +1054,7 @@ function deserializeSubscribePacket(
 
     if (
       retain_handling !==
-      RetainHandling.Send_retained_messages_at_the_time_of_the_subscribe
+        RetainHandling.Send_retained_messages_at_the_time_of_the_subscribe
     ) {
       subscription.retain_handling = retain_handling;
     }
@@ -1132,7 +1106,10 @@ function deserializeSubAckPacket(
 
   if (ret.reason_codes.length === 0) {
     // [MQTT-3.9.3-2] A SUBACK must contain at least one reason code.
-    throw new Error("SubAck must contain at least one reason code");
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
+      "SubAck must contain at least one reason code",
+    );
   }
 
   return ret;
@@ -1210,7 +1187,10 @@ function deserializeUnsubAckPacket(
 
   if (ret.reason_codes.length === 0) {
     // [MQTT-3.11.3-2] An UNSUBACK must contain at least one reason code.
-    throw new Error("UnsubAck must contain at least one reason code");
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
+      "UnsubAck must contain at least one reason code",
+    );
   }
 
   return ret;
@@ -1331,7 +1311,6 @@ export function deserializePacket(
   fixedHeader: FixedHeader,
   reader: DataReader,
   options?: PublishDeserializeOptions,
-  resolveTopicAlias?: TopicAliasResolver,
 ): AllPacket {
   const r = reader.getDataReader(fixedHeader.length);
   let packet: AllPacket | undefined;
@@ -1345,12 +1324,7 @@ export function deserializePacket(
       packet = deserializeConnAckPacket(fixedHeader, r);
       break;
     case ControlPacketType.Publish:
-      packet = deserializePublishPacket(
-        fixedHeader,
-        r,
-        options,
-        resolveTopicAlias,
-      );
+      packet = deserializePublishPacket(fixedHeader, r, options);
       break;
     case ControlPacketType.PubAck:
       packet = deserializePubAckPacket(fixedHeader, r);

@@ -2,22 +2,19 @@
  * Copyright 2023-2026 Bernd Amend. BSD-3 license.
  * For environments that don't have a WebSocketStream we use the implementation from https://streams.spec.whatwg.org/#example-both
  */
-function toError(value: unknown): Error {
-  if (Error.isError(value)) return value;
-  try {
-    return new Error(String(value), { cause: value });
-  } catch {
-    return new Error("Operation failed with a non-Error value", {
-      cause: value,
-    });
-  }
-}
+import { abortReason, isArrayBuffer, toError } from "./internal.ts";
 
-function abortReason(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason;
-  return reason !== undefined
-    ? toError(reason)
-    : new DOMException("Aborted", "AbortError");
+function safeClose(ws: WebSocket, code?: number): void {
+  try {
+    if (
+      ws.readyState !== WebSocket.CLOSED &&
+      ws.readyState !== WebSocket.CLOSING
+    ) {
+      ws.close(code);
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export function streamifyWebSocket(
@@ -53,29 +50,121 @@ export function streamifyWebSocket(
   };
 }
 
-export class WebSocketSource {
-  private _ws: WebSocket;
-  constructor(ws: WebSocket) {
-    this._ws = ws;
+/**
+ * Opens a WebSocket, waits for the `open` event (optionally validating the
+ * negotiated subprotocol), and returns Web Streams wrapping it.
+ */
+export function openWebSocket(
+  url: string | URL,
+  options?: {
+    protocols?: string | string[];
+    expectedProtocol?: string;
+    signal?: AbortSignal;
+  },
+): Promise<{
+  readable: ReadableStream<string | Uint8Array<ArrayBuffer>>;
+  writable: WritableStream<Parameters<WebSocket["send"]>[0]>;
+}> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(abortReason(signal));
   }
 
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, options?.protocols);
+    ws.binaryType = "arraybuffer";
+    let settled = false;
+
+    const cleanup = () => {
+      ws.removeEventListener("open", onOpen);
+      ws.removeEventListener("error", onError);
+      ws.removeEventListener("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (error: Error, closeSocket = true) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (closeSocket) safeClose(ws);
+      reject(error);
+    };
+
+    const onOpen = () => {
+      if (settled) return;
+      if (
+        options?.expectedProtocol !== undefined &&
+        ws.protocol !== options.expectedProtocol
+      ) {
+        fail(
+          new Error(
+            `WebSocket server did not select the '${options.expectedProtocol}' subprotocol (got '${ws.protocol}')`,
+          ),
+        );
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve({
+        readable: new ReadableStream(new WebSocketSource(ws)),
+        writable: new WritableStream(new WebSocketSink(ws)),
+      });
+    };
+
+    const onError = () => {
+      fail(new Error("The WebSocket errored!"));
+    };
+
+    const onClose = () => {
+      fail(new Error("The connection was closed!"), false);
+    };
+
+    const onAbort = () => {
+      fail(abortReason(signal));
+    };
+
+    if (ws.readyState === WebSocket.OPEN) {
+      onOpen();
+      return;
+    }
+    if (
+      ws.readyState === WebSocket.CLOSING ||
+      ws.readyState === WebSocket.CLOSED
+    ) {
+      onClose();
+      return;
+    }
+
+    ws.addEventListener("open", onOpen);
+    ws.addEventListener("error", onError);
+    ws.addEventListener("close", onClose);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export class WebSocketSource {
+  #ws: WebSocket;
   #cleanup?: () => void;
   #closed = false;
+
+  constructor(ws: WebSocket) {
+    this.#ws = ws;
+  }
 
   start(
     controller: ReadableStreamDefaultController<
       string | Uint8Array<ArrayBuffer>
     >,
   ) {
-    if (this._ws.readyState === WebSocket.CLOSED) {
+    if (this.#ws.readyState === WebSocket.CLOSED) {
       this.#closed = true;
       controller.close();
       return;
     }
 
-    if (this._ws.binaryType !== "arraybuffer") {
+    if (this.#ws.binaryType !== "arraybuffer") {
       try {
-        this._ws.binaryType = "arraybuffer";
+        this.#ws.binaryType = "arraybuffer";
       } catch {
         // Some custom/mock WebSocket implementations may have a read-only binaryType.
       }
@@ -92,6 +181,21 @@ export class WebSocketSource {
       }
     };
 
+    const enqueueInOrder = (chunk: string | Uint8Array<ArrayBuffer>) => {
+      if (!pending) {
+        enqueue(chunk);
+        return;
+      }
+      const current = pending
+        .then(() => {
+          enqueue(chunk);
+        })
+        .finally(() => {
+          if (pending === current) pending = undefined;
+        });
+      pending = current;
+    };
+
     const finish = (error?: Error) => {
       if (this.#closed) return;
       this.#closed = true;
@@ -105,40 +209,24 @@ export class WebSocketSource {
 
     const onMessage = (event: MessageEvent<unknown>) => {
       const data = event.data;
-      if (data instanceof ArrayBuffer) {
-        const chunk = new Uint8Array(data);
-        if (pending) {
-          const current = pending
-            .then(() => {
-              enqueue(chunk);
-            })
-            .finally(() => {
-              if (pending === current) pending = undefined;
-            });
-          pending = current;
-        } else {
-          enqueue(chunk);
-        }
+      if (isArrayBuffer(data)) {
+        enqueueInOrder(new Uint8Array(data));
       } else if (typeof data === "string") {
-        if (pending) {
-          const current = pending
-            .then(() => {
-              enqueue(data);
-            })
-            .finally(() => {
-              if (pending === current) pending = undefined;
-            });
-          pending = current;
-        } else {
-          enqueue(data);
-        }
+        enqueueInOrder(data);
+      } else if (ArrayBuffer.isView(data)) {
+        enqueueInOrder(
+          new Uint8Array(
+            data.buffer as ArrayBuffer,
+            data.byteOffset,
+            data.byteLength,
+          ),
+        );
       } else if (typeof Blob !== "undefined" && data instanceof Blob) {
         const arrayBufferPromise = data.arrayBuffer();
         const prev = pending ?? Promise.resolve();
         const current = prev
           .then(async () => {
-            const buf = await arrayBufferPromise;
-            enqueue(new Uint8Array(buf));
+            enqueue(new Uint8Array(await arrayBufferPromise));
           })
           .catch((e: unknown) => {
             this.#cleanup?.();
@@ -150,6 +238,7 @@ export class WebSocketSource {
         pending = current;
       }
     };
+
     const onClose = () => {
       this.#cleanup?.();
       if (pending) {
@@ -160,47 +249,40 @@ export class WebSocketSource {
         finish();
       }
     };
+
     const onError = () => {
       this.#cleanup?.();
       finish(new Error("The WebSocket errored!"));
     };
+
     this.#cleanup = () => {
-      this._ws.removeEventListener("message", onMessage);
-      this._ws.removeEventListener("close", onClose);
-      this._ws.removeEventListener("error", onError);
+      this.#ws.removeEventListener("message", onMessage);
+      this.#ws.removeEventListener("close", onClose);
+      this.#ws.removeEventListener("error", onError);
       this.#cleanup = undefined;
     };
-    this._ws.addEventListener("message", onMessage);
-    this._ws.addEventListener("close", onClose);
-    this._ws.addEventListener("error", onError);
+    this.#ws.addEventListener("message", onMessage);
+    this.#ws.addEventListener("close", onClose);
+    this.#ws.addEventListener("error", onError);
   }
 
   cancel() {
     this.#closed = true;
     this.#cleanup?.();
-    try {
-      if (
-        this._ws.readyState !== WebSocket.CLOSED &&
-        this._ws.readyState !== WebSocket.CLOSING
-      ) {
-        this._ws.close();
-      }
-    } catch {
-      // ignore
-    }
+    safeClose(this.#ws);
   }
 }
 
 export class WebSocketSink {
-  private _ws: WebSocket;
+  #ws: WebSocket;
+  #signal?: AbortSignal;
   #closing = false;
   #writeSignal?: AbortSignal;
   #cleanup?: () => void;
-  constructor(
-    ws: WebSocket,
-    private readonly signal?: AbortSignal,
-  ) {
-    this._ws = ws;
+
+  constructor(ws: WebSocket, signal?: AbortSignal) {
+    this.#ws = ws;
+    this.#signal = signal;
   }
 
   #attachPermanentListeners(controller: WritableStreamDefaultController) {
@@ -217,12 +299,12 @@ export class WebSocketSink {
       controller.error(new Error("The WebSocket errored!"));
     };
     this.#cleanup = () => {
-      this._ws.removeEventListener("close", onClose);
-      this._ws.removeEventListener("error", onError);
+      this.#ws.removeEventListener("close", onClose);
+      this.#ws.removeEventListener("error", onError);
       this.#cleanup = undefined;
     };
-    this._ws.addEventListener("close", onClose, { once: true });
-    this._ws.addEventListener("error", onError);
+    this.#ws.addEventListener("close", onClose, { once: true });
+    this.#ws.addEventListener("error", onError);
   }
 
   #waitTick(): Promise<void> {
@@ -231,48 +313,60 @@ export class WebSocketSink {
       return Promise.reject(abortReason(signal));
     }
     return new Promise<void>((resolve, reject) => {
-      if (!signal) {
-        setTimeout(resolve, 10);
-        return;
-      }
-      const onAbort = () => {
+      let settled = false;
+      const cleanup = () => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.#ws.removeEventListener("close", onClose);
+        this.#ws.removeEventListener("error", onError);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(abortReason(signal));
       };
+      const onClose = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error("The connection was closed!"));
+      };
+      const onError = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error("The WebSocket errored!"));
+      };
       const timer = setTimeout(() => {
-        signal.removeEventListener("abort", onAbort);
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve();
       }, 10);
-      signal.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.#ws.addEventListener("close", onClose, { once: true });
+      this.#ws.addEventListener("error", onError, { once: true });
     });
   }
 
   start(controller: WritableStreamDefaultController): Promise<void> {
     this.#writeSignal = controller.signal;
 
-    if (this.signal?.aborted) {
+    if (this.#signal?.aborted) {
       this.#closing = true;
-      try {
-        if (
-          this._ws.readyState !== WebSocket.CLOSED &&
-          this._ws.readyState !== WebSocket.CLOSING
-        ) {
-          this._ws.close();
-        }
-      } catch {
-        // ignore
-      }
-      return Promise.reject(abortReason(this.signal));
+      safeClose(this.#ws);
+      return Promise.reject(abortReason(this.#signal));
     }
 
     if (
-      this._ws.readyState === WebSocket.CLOSED ||
-      this._ws.readyState === WebSocket.CLOSING
+      this.#ws.readyState === WebSocket.CLOSED ||
+      this.#ws.readyState === WebSocket.CLOSING
     ) {
       return Promise.reject(new Error("The connection was closed!"));
     }
 
-    if (this._ws.readyState === WebSocket.OPEN) {
+    if (this.#ws.readyState === WebSocket.OPEN) {
       this.#attachPermanentListeners(controller);
       return Promise.resolve();
     }
@@ -280,10 +374,10 @@ export class WebSocketSink {
     return new Promise((resolve, reject) => {
       let settled = false;
       const cleanup = () => {
-        this._ws.removeEventListener("open", onOpen);
-        this._ws.removeEventListener("error", onError);
-        this._ws.removeEventListener("close", onClose);
-        this.signal?.removeEventListener("abort", onSignalAbort);
+        this.#ws.removeEventListener("open", onOpen);
+        this.#ws.removeEventListener("error", onError);
+        this.#ws.removeEventListener("close", onClose);
+        this.#signal?.removeEventListener("abort", onSignalAbort);
         controller.signal.removeEventListener("abort", onControllerAbort);
       };
 
@@ -311,81 +405,64 @@ export class WebSocketSink {
         settled = true;
         this.#closing = true;
         cleanup();
-        try {
-          if (
-            this._ws.readyState !== WebSocket.CLOSED &&
-            this._ws.readyState !== WebSocket.CLOSING
-          ) {
-            this._ws.close();
-          }
-        } catch {
-          // ignore
-        }
+        safeClose(this.#ws);
         reject(abortReason(signal));
       };
       const onSignalAbort = () => {
-        if (this.signal) abortOpening(this.signal);
+        if (this.#signal) abortOpening(this.#signal);
       };
       const onControllerAbort = () => {
         abortOpening(controller.signal);
       };
 
-      this.signal?.addEventListener("abort", onSignalAbort, { once: true });
+      this.#signal?.addEventListener("abort", onSignalAbort, { once: true });
       controller.signal.addEventListener("abort", onControllerAbort, {
         once: true,
       });
-      this._ws.addEventListener("open", onOpen);
-      this._ws.addEventListener("error", onError);
-      this._ws.addEventListener("close", onClose);
+      this.#ws.addEventListener("open", onOpen);
+      this.#ws.addEventListener("error", onError);
+      this.#ws.addEventListener("close", onClose);
     });
   }
 
   async write(chunk: Parameters<WebSocket["send"]>[0]) {
     while (
-      this._ws.readyState === WebSocket.OPEN &&
-      this._ws.bufferedAmount > 1024 * 1024
+      this.#ws.readyState === WebSocket.OPEN &&
+      this.#ws.bufferedAmount > 1024 * 1024
     ) {
-      this.#writeSignal?.throwIfAborted();
+      if (this.#writeSignal?.aborted) throw abortReason(this.#writeSignal);
       await this.#waitTick();
     }
-    this.#writeSignal?.throwIfAborted();
-    if (this._ws.readyState !== WebSocket.OPEN)
+    if (this.#writeSignal?.aborted) throw abortReason(this.#writeSignal);
+    if (this.#ws.readyState !== WebSocket.OPEN) {
       throw new Error("The WebSocket is not open");
-    this._ws.send(chunk);
+    }
+    this.#ws.send(chunk);
   }
 
   async close(): Promise<void> {
     while (
-      this._ws.readyState === WebSocket.OPEN &&
-      this._ws.bufferedAmount > 0
+      this.#ws.readyState === WebSocket.OPEN &&
+      this.#ws.bufferedAmount > 0
     ) {
-      this.#writeSignal?.throwIfAborted();
+      if (this.#writeSignal?.aborted) throw abortReason(this.#writeSignal);
       await this.#waitTick();
     }
-    this.#writeSignal?.throwIfAborted();
+    if (this.#writeSignal?.aborted) throw abortReason(this.#writeSignal);
     return this.#closeWS(1000);
   }
 
   abort(_reason?: unknown): Promise<void> {
     this.#closing = true;
     this.#cleanup?.();
-    try {
-      if (
-        this._ws.readyState !== WebSocket.CLOSED &&
-        this._ws.readyState !== WebSocket.CLOSING
-      ) {
-        this._ws.close(4000);
-      }
-    } catch {
-      // ignore
-    }
+    safeClose(this.#ws, 4000);
     return Promise.resolve();
   }
 
-  #closeWS(code?: number, reasonString?: string): Promise<void> {
+  #closeWS(code: number): Promise<void> {
     this.#closing = true;
     this.#cleanup?.();
-    if (this._ws.readyState === WebSocket.CLOSED) return Promise.resolve();
+    if (this.#ws.readyState === WebSocket.CLOSED) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const onClose = (e: CloseEvent) => {
         if (e.wasClean) {
@@ -394,11 +471,11 @@ export class WebSocketSink {
           reject(new Error("The connection was not closed cleanly"));
         }
       };
-      this._ws.addEventListener("close", onClose, { once: true });
+      this.#ws.addEventListener("close", onClose, { once: true });
       try {
-        this._ws.close(code, reasonString);
+        this.#ws.close(code);
       } catch (e: unknown) {
-        this._ws.removeEventListener("close", onClose);
+        this.#ws.removeEventListener("close", onClose);
         reject(toError(e));
       }
     });

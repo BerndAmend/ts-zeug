@@ -12,14 +12,15 @@ export enum CustomPacketType {
   PingFailed = 102,
   CloseLocally = 103,
   /**
-   * The server permanently refused the connection (bad credentials, banned,
-   * invalid client id, unsupported protocol, malformed CONNECT, ...).
+   * The server permanently refused or terminated the connection (bad
+   * credentials, banned, invalid client id, session taken over, server moved,
+   * ...).
    *
    * The client stops reconnecting automatically and the readable stream ends
    * after this event. The consumer has to react explicitly: update the connect
    * packet/credentials and call `open()` again, or create a new client. The
-   * rejected CONNACK packet itself is emitted as well, immediately before this
-   * event.
+   * rejected CONNACK or server DISCONNECT packet itself is emitted immediately
+   * before this event.
    */
   ConnectionRefused = 104,
   Error = 200,
@@ -30,26 +31,27 @@ export enum CustomPacketType {
  */
 export type CustomPackets =
   | {
-      type:
-        | CustomPacketType.Error
-        | CustomPacketType.FailedConnectionAttempt
-        | CustomPacketType.ConnectionRefused;
-      msg?: string | Error;
-    }
+    type:
+      | CustomPacketType.Error
+      | CustomPacketType.FailedConnectionAttempt
+      | CustomPacketType.ConnectionRefused;
+    msg?: string | Error;
+  }
   | {
-      type:
-        | CustomPacketType.ConnectionClosed
-        | CustomPacketType.PingFailed
-        | CustomPacketType.CloseLocally;
-    };
+    type:
+      | CustomPacketType.ConnectionClosed
+      | CustomPacketType.PingFailed
+      | CustomPacketType.CloseLocally;
+  };
 
 /**
  * An UnderlyingSource implementation for the Client's readable stream.
  * Manages the controller and handles enqueue/close/error operations safely.
  */
-export class ClientSource implements UnderlyingSource<
-  AllPacket | CustomPackets
-> {
+export class ClientSource implements
+  UnderlyingSource<
+    AllPacket | CustomPackets
+  > {
   #controller?: ReadableStreamDefaultController<AllPacket | CustomPackets>;
   #closed = false;
 
@@ -71,10 +73,9 @@ export class ClientSource implements UnderlyingSource<
    * Enqueues a packet to the readable stream.
    * @param p - The packet to enqueue
    */
-  enqueue(p: AllPacket | CustomPackets) {
-    if (this.#closed || !this.#controller) return false;
+  enqueue(p: AllPacket | CustomPackets): void {
+    if (this.#closed || !this.#controller) return;
     this.#controller.enqueue(p);
-    return true;
   }
 
   /** Closes the readable stream. */

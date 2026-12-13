@@ -5,9 +5,12 @@ A collection of TypeScript utilities for Node.js, Deno, Bun, and the browser.
 ## Modules
 
 - `ts-zeug` (root): re-exports `helper`, `msgpack`, and `mqtt`
-- `ts-zeug/helper`: binary `DataReader` / `DataWriter`, `delay`, `deadline`, `abortable`, and WebSocket stream utilities
-- `ts-zeug/msgpack`: MessagePack serializer, deserializer, and `DeserializerStream`
-- `ts-zeug/mqtt`: MQTT 5.0 client for QoS 0, packet types, serializer, deserializer, `DeserializeStream`, and `TopicAliasMapper`
+- `ts-zeug/helper`: binary `DataReader` / `DataWriter`, `delay`, `deadline`,
+  `abortable`, and WebSocket stream utilities
+- `ts-zeug/msgpack`: MessagePack serializer, deserializer, and
+  `DeserializerStream`
+- `ts-zeug/mqtt`: MQTT 5.0 client for QoS 0, packet types, serializer,
+  deserializer, `DeserializeStream`, and `TopicAliasMapper`
 
 ## Development
 

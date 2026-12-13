@@ -389,7 +389,14 @@ test("DataReader littleEndian: reads 64-bit values", () => {
 
   // 2^63 has the sign bit set: unsigned vs signed interpretation differs
   const signBitBytes = new Uint8Array([
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x80,
   ]);
   const c = new DataReader(signBitBytes, undefined, undefined, true);
   assertEquals(c.getBigUint64(), 2n ** 63n);
@@ -691,6 +698,13 @@ test("DataReader: accepts ArrayBufferView and cross-realm ArrayBuffer", () => {
 
   const foreignReader = new DataReader(foreignBuf);
   assertEquals(foreignReader.getUint32(), 0xdeadbeef);
+
+  // Spoofed Symbol.toStringTag must not fool DataReader or intoUint8Array
+  const spoofed = { [Symbol.toStringTag]: "ArrayBuffer", byteLength: 4 };
+  assertThrows(
+    () => new DataReader(spoofed as unknown as ArrayBuffer),
+    TypeError,
+  );
 });
 
 test("DataWriter: constructor rejects invalid bufferSize and accepts 0", () => {

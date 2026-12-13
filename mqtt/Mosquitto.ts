@@ -25,7 +25,12 @@ import { join } from "node:path";
 export function findMosquitto(): string | undefined {
   const override = process.env.MQTT_TEST_MOSQUITTO;
   if (override) {
-    return existsSync(override) ? override : undefined;
+    if (override.includes("/") || override.includes("\\")) {
+      return existsSync(override) ? override : undefined;
+    }
+    return spawnSync(override, ["-h"], { stdio: "ignore" }).error === undefined
+      ? override
+      : undefined;
   }
 
   if (spawnSync("mosquitto", ["-h"], { stdio: "ignore" }).error === undefined) {
@@ -70,8 +75,8 @@ export class Mosquitto {
   /** Optional bind address for the listeners. */
   brokerBindAddress: string;
 
-  #tempDir: string;
-  #configFilename: string;
+  #tempDir: string | undefined;
+  #configFilename: string | undefined;
   #child: ChildProcess | undefined;
   #startError: Error | undefined;
   #exitPromise: Promise<void> | undefined;
@@ -84,8 +89,6 @@ export class Mosquitto {
   constructor(port = 1883, brokerBindAddress = "") {
     this.port = port;
     this.brokerBindAddress = brokerBindAddress;
-    this.#tempDir = mkdtempSync(join(tmpdir(), "ts-zeug-mosquitto-"));
-    this.#configFilename = join(this.#tempDir, "mosquitto.conf");
   }
 
   /** Stops the broker if it is running and removes its temporary directory. */
@@ -93,11 +96,14 @@ export class Mosquitto {
     await this.stop();
   }
 
-  #writeMosquittoConfig() {
-    if (!existsSync(this.#tempDir)) {
+  #writeMosquittoConfig(): string {
+    if (this.#tempDir === undefined || !existsSync(this.#tempDir)) {
       this.#tempDir = mkdtempSync(join(tmpdir(), "ts-zeug-mosquitto-"));
       this.#configFilename = join(this.#tempDir, "mosquitto.conf");
     }
+    const configFilename = this.#configFilename ??
+      join(this.#tempDir, "mosquitto.conf");
+    this.#configFilename = configFilename;
     const config = `persistent_client_expiration 1d
 set_tcp_nodelay true
 max_packet_size 16777216
@@ -110,14 +116,15 @@ protocol mqtt
 listener ${this.port + 1} ${this.brokerBindAddress}
 protocol websockets
 `;
-    writeFileSync(this.#configFilename, config);
+    writeFileSync(configFilename, config);
+    return configFilename;
   }
 
-  #startProcess() {
+  #startProcess(configFilename: string) {
     this.#startError = undefined;
     const child = spawn(
       findMosquitto() ?? "mosquitto",
-      ["-c", this.#configFilename],
+      ["-c", configFilename],
       {
         stdio: ["pipe", "ignore", "inherit"],
       },
@@ -144,8 +151,8 @@ protocol websockets
       throw new Error("mosquitto was already started");
     }
 
-    this.#writeMosquittoConfig();
-    this.#startProcess();
+    const configFilename = this.#writeMosquittoConfig();
+    this.#startProcess(configFilename);
   }
 
   /** Terminates the broker process, waits for it to exit, and cleans up temporary files. */
@@ -192,8 +199,12 @@ protocol websockets
 
   /** Removes the generated temporary configuration directory. */
   #cleanupTempDir() {
+    if (this.#tempDir === undefined) return;
+    const dir = this.#tempDir;
+    this.#tempDir = undefined;
+    this.#configFilename = undefined;
     try {
-      rmSync(this.#tempDir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
     } catch {
       // ignore
     }
