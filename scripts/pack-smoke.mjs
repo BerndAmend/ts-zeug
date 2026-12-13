@@ -4,16 +4,17 @@
  * `./mqtt` subpaths, and the published type declarations.
  *
  * Run with `npm run test:pack`. `npm pack` triggers `prepack`, so the tarball
- * always matches the current sources.
+ * always matches the current sources. Pass `--tarball <path>` to smoke-test an
+ * already-packed tarball without running `npm pack` again.
  *
  * @license MIT
  * @copyright 2026 Bernd Amend
  */
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const repo = dirname(import.meta.dirname);
 const tsc = createRequire(import.meta.url).resolve("typescript/bin/tsc6");
@@ -43,12 +44,45 @@ function runNpm(args, options) {
     : run("npm", args, options);
 }
 
+function parseTarballArg(argv) {
+  let tarball;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--tarball") {
+      const next = argv[++i];
+      if (!next || next.startsWith("-")) {
+        throw new Error("Missing path after --tarball");
+      }
+      tarball = resolve(next);
+    } else if (arg.startsWith("--tarball=")) {
+      const value = arg.slice("--tarball=".length);
+      if (!value) {
+        throw new Error("Missing path after --tarball=");
+      }
+      tarball = resolve(value);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return tarball;
+}
+
+const providedTarball = parseTarballArg(process.argv.slice(2));
 const workspace = await mkdtemp(join(tmpdir(), "ts-zeug-pack-"));
 try {
-  const packOutput = runNpm(["pack", "--pack-destination", workspace], {
-    cwd: repo,
-  });
-  const tarball = join(workspace, packOutput.trim().split("\n").at(-1));
+  let tarball = providedTarball;
+  if (tarball) {
+    await access(tarball);
+  } else {
+    const packOutput = runNpm(["pack", "--pack-destination", workspace], {
+      cwd: repo,
+    });
+    const filename = packOutput.trim().split(/\r?\n/).at(-1)?.trim();
+    if (!filename) {
+      throw new Error("npm pack did not output a tarball filename");
+    }
+    tarball = join(workspace, filename);
+  }
 
   await writeFile(
     join(workspace, "package.json"),

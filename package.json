@@ -1,6 +1,6 @@
 {
   "name": "ts-zeug",
-  "version": "1.7.3",
+  "version": "2.0.0",
   "description": "MQTT 5.0 client and MessagePack utilities for Node.js, Deno, Bun and the browser.",
   "author": "Bernd Amend <typescript@berndamend.de>",
   "license": "MIT",
@@ -74,7 +74,7 @@
     "typecheck": "tsc6 --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
-    "lint:package": "publint && attw --pack . --profile esm-only",
+    "lint:package": "node scripts/lint-package.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
