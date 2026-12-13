@@ -14,9 +14,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 
-const repo = dirname(fileURLToPath(new URL(".", import.meta.url)));
+const repo = dirname(import.meta.dirname);
 const tsc = createRequire(import.meta.url).resolve("typescript/bin/tsc6");
 
 /** Runs a command and fails the script with its output on a non-zero exit. */

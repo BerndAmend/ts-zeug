@@ -8,31 +8,6 @@
  * @copyright 2026 Bernd Amend
  */
 import nodeAssert from "node:assert/strict";
-import net from "node:net";
-
-/**
- * Returns a port that was just released by the OS. Tests use it to provoke a
- * connection failure without hard-coding a port that another process may own.
- */
-export async function getClosedPort(): Promise<number> {
-  const server = net.createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const address = server.address();
-  if (address === null || typeof address === "string") {
-    server.close();
-    throw new Error("Expected an IP address for the ephemeral port");
-  }
-  await new Promise<void>((resolve, reject) => {
-    server.close((error) => {
-      if (error) reject(error);
-      else resolve();
-    });
-  });
-  return address.port;
-}
 
 /**
  * Node's assertion overloads reject `string | undefined` as the message, so
@@ -61,32 +36,6 @@ export function assertEquals(
     nodeAssert.deepEqual(actual, expected);
   } else {
     nodeAssert.deepEqual(actual, expected, message);
-  }
-}
-
-/** Throws when `actual` and `expected` are deeply equal. */
-export function assertNotEquals(
-  actual: unknown,
-  expected: unknown,
-  message?: string,
-): void {
-  if (message === undefined) {
-    nodeAssert.notDeepEqual(actual, expected);
-  } else {
-    nodeAssert.notDeepEqual(actual, expected, message);
-  }
-}
-
-/** Throws when `actual` and `expected` are not strictly equal. */
-export function assertStrictEquals(
-  actual: unknown,
-  expected: unknown,
-  message?: string,
-): void {
-  if (message === undefined) {
-    nodeAssert.strictEqual(actual, expected);
-  } else {
-    nodeAssert.strictEqual(actual, expected, message);
   }
 }
 

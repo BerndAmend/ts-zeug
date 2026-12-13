@@ -1,9 +1,10 @@
-import { fileURLToPath } from "node:url";
+import path from "node:path";
 import { defineConfig } from "vitest/config";
 import { playwright } from "@vitest/browser-playwright";
 
-const browserSocketStub = fileURLToPath(
-  new URL("./helper/socket.browser.ts", import.meta.url),
+const browserSocketStub = path.resolve(
+  import.meta.dirname,
+  "helper/socket.browser.ts",
 );
 
 export default defineConfig({
@@ -26,7 +27,6 @@ export default defineConfig({
     // Browser suites only. Node suites use vitest.config.ts.
     include: ["**/*.browser_test.ts"],
     exclude: ["**/node_modules/**", "dist/**", "examples/**"],
-    setupFiles: [],
     browser: {
       enabled: true,
       provider: playwright(),

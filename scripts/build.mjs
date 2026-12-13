@@ -16,15 +16,16 @@
  * @copyright 2026 Bernd Amend
  */
 import { spawnSync } from "node:child_process";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "..");
 const require = createRequire(import.meta.url);
 const tsc = require.resolve("typescript/bin/tsc6");
 const distDir = path.join(root, "dist");
+
+rmSync(distDir, { recursive: true, force: true });
 
 const compile = spawnSync(
   process.execPath,
@@ -41,22 +42,12 @@ if (compile.status !== 0) {
   process.exit(compile.status ?? 1);
 }
 
-/** Recursively yields all file paths under `dir`. */
-function walk(dir) {
-  const files = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...walk(full));
-    } else if (entry.isFile()) {
-      files.push(full);
-    }
-  }
-  return files;
-}
-
-for (const file of walk(distDir)) {
-  if (!file.endsWith(".d.ts")) continue;
+for (const entry of readdirSync(distDir, {
+  recursive: true,
+  withFileTypes: true,
+})) {
+  if (!entry.isFile() || !entry.name.endsWith(".d.ts")) continue;
+  const file = path.join(entry.parentPath, entry.name);
   const original = readFileSync(file, "utf8");
   const updated = original
     .replace(/(from\s+["']\.\.?\/[^"']+?)\.ts(["'])/g, "$1.js$2")

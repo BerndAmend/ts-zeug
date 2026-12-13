@@ -14,14 +14,13 @@
  */
 import { builtinModules } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { build } from "vite";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "..");
 
 const nodeBuiltins = new Set(
   builtinModules.flatMap((mod) =>
-    mod.startsWith("node:") ? [mod, mod.slice(5)] : [mod, `node:${mod}`]
+    mod.startsWith("node:") ? [mod, mod.slice(5)] : [mod, `node:${mod}`],
   ),
 );
 
@@ -76,7 +75,7 @@ async function bundleAndVerifyBrowser(entry) {
       if (
         item.modules &&
         Object.keys(item.modules).some((id) =>
-          id.includes("__vite-browser-external")
+          id.includes("__vite-browser-external"),
         )
       ) {
         throw new Error(
@@ -88,9 +87,9 @@ async function bundleAndVerifyBrowser(entry) {
 
   if (seenBuiltins.size > 0) {
     throw new Error(
-      `browser bundle depends on Node builtins: ${
-        [...seenBuiltins].join(", ")
-      }`,
+      `browser bundle depends on Node builtins: ${[...seenBuiltins].join(
+        ", ",
+      )}`,
     );
   }
 }
@@ -114,9 +113,9 @@ if (process.argv.includes("--self-test")) {
   }
   if (!(caught instanceof Error) || !caught.message.includes("node:net")) {
     throw new Error(
-      `browser build gate did not reject a node: import (got: ${
-        String(caught)
-      })`,
+      `browser build gate did not reject a node: import (got: ${String(
+        caught,
+      )})`,
     );
   }
   console.log("browser bundle gate self-test ok");

@@ -10,7 +10,12 @@ import { findMosquitto, Mosquitto } from "./mqtt/Mosquitto.ts";
 
 let broker: Mosquitto | undefined;
 
-function getFreePortPair(): Promise<number> {
+function getFreePortPair(attemptsRemaining = 20): Promise<number> {
+  if (attemptsRemaining <= 0) {
+    return Promise.reject(
+      new Error("Could not find a free consecutive port pair"),
+    );
+  }
   return new Promise((resolve, reject) => {
     const srv1 = net.createServer();
     srv1.once("error", reject);
@@ -22,10 +27,16 @@ function getFreePortPair(): Promise<number> {
         return;
       }
       const port = addr.port;
+      if (port >= 65535) {
+        srv1.close(() => {
+          resolve(getFreePortPair(attemptsRemaining - 1));
+        });
+        return;
+      }
       const srv2 = net.createServer();
       srv2.once("error", () => {
         srv1.close(() => {
-          resolve(getFreePortPair());
+          resolve(getFreePortPair(attemptsRemaining - 1));
         });
       });
       srv2.listen(port + 1, "127.0.0.1", () => {

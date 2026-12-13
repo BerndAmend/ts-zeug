@@ -7,10 +7,6 @@ await using client = new mqtt.Client(
   "mqtt://localhost",
   {
     keepalive: 10 as mqtt.Seconds,
-    // will: {
-    //   topic: mqtt.asTopic("hi"),
-    //   retain: true,
-    // },
   },
   {
     publishDeserializeOptions: mqtt.PublishDeserializeOptions.UTF8String,
@@ -54,24 +50,14 @@ try {
         break;
       }
       case mqtt.ControlPacketType.Publish: {
+        const style = `${p.retain ? "color: blue;" : ""} font-weight: bold`;
         if (p.payload === undefined) {
-          console.log(
-            `%c${p.topic}`,
-            `${p.retain ? "color: blue;" : ""} font-weight: bold`,
-          );
+          console.log(`%c${p.topic}`, style);
         } else {
           try {
-            console.log(
-              `%c${p.topic}`,
-              `${p.retain ? "color: blue;" : ""} font-weight: bold`,
-              JSON.parse(p.payload as string),
-            );
+            console.log(`%c${p.topic}`, style, JSON.parse(p.payload as string));
           } catch {
-            console.log(
-              `%c${p.topic}`,
-              `${p.retain ? "color: blue;" : ""} font-weight: bold`,
-              p.payload,
-            );
+            console.log(`%c${p.topic}`, style, p.payload);
           }
         }
         break;

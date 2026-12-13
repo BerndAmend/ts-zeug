@@ -4,12 +4,7 @@ export default defineConfig({
   test: {
     environment: "node",
     // The project uses the `*_test.ts` naming convention.
-    include: [
-      "mqtt/**/*_test.ts",
-      "msgpack/**/*_test.ts",
-      "helper/**/*_test.ts",
-      "*_test.ts",
-    ],
+    include: ["**/*_test.ts"],
     exclude: [
       "**/node_modules/**",
       "dist/**",

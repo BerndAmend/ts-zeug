@@ -63,7 +63,6 @@
   },
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
-    "prebuild": "npm run clean",
     "build": "node scripts/build.mjs",
     "prepack": "npm run build",
     "test": "vitest run",

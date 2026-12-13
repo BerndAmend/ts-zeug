@@ -22,8 +22,8 @@ import {
   ConnectReasonCode,
   ControlPacketType,
   CustomPacketType,
+  type Milliseconds,
 } from "../../mqtt/mod.ts";
-import type { Milliseconds } from "../../mqtt/packets.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -57,7 +57,6 @@ function fmtLat(ms: number): string {
   if (ms <= 0) return "0s";
   if (ms < 0.001) return `${(ms * 1e6).toFixed(0)}ns`;
   if (ms < 1) return `${(ms * 1e3).toFixed(0)}µs`;
-  if (ms < 1000) return `${ms.toFixed(2)}ms`;
   return `${ms.toFixed(2)}ms`;
 }
 
@@ -154,12 +153,12 @@ async function run(
       if (value.type !== ControlPacketType.Publish) continue;
       const now = performance.now();
       const payload = value.payload;
-      const bytes = payload instanceof DataReader
-        ? payload.asUint8Array()
-        : payload;
-      const stamp = typeof bytes === "string"
-        ? bytes
-        : decoder.decode(bytes?.subarray(0, TS_LEN));
+      const bytes =
+        payload instanceof DataReader ? payload.asUint8Array() : payload;
+      const stamp =
+        typeof bytes === "string"
+          ? bytes
+          : decoder.decode(bytes?.subarray(0, TS_LEN));
       const timestamp = decodeTimestamp(stamp);
       if (timestamp > 0) {
         latencies.push(now - timestamp);
@@ -222,9 +221,10 @@ async function run(
 
   // Compute stats
   const lStats = stats(latencies);
-  const wall = recvTimes.length >= 2
-    ? (recvTimes[recvTimes.length - 1] ?? 0) - (recvTimes[0] ?? 0)
-    : 0;
+  const wall =
+    recvTimes.length >= 2
+      ? (recvTimes[recvTimes.length - 1] ?? 0) - (recvTimes[0] ?? 0)
+      : 0;
 
   const rates: number[] = [];
   const tputs: number[] = [];
@@ -238,9 +238,8 @@ async function run(
   const rStats = stats(rates);
   const tpStats = stats(tputs);
   const overallRate = wall > 0 ? recvTimes.length / (wall / 1000) : 0;
-  const overallTput = wall > 0
-    ? (recvTimes.length * payloadSize) / (wall / 1000)
-    : 0;
+  const overallTput =
+    wall > 0 ? (recvTimes.length * payloadSize) / (wall / 1000) : 0;
 
   return {
     size: payloadSize,
@@ -291,18 +290,8 @@ if (import.meta.main) {
   const dur = Math.max(1, parseInt(args.duration));
   const inflight = Math.max(0, parseInt(args["max-inflight"]));
   const defaults = [
-    10,
-    100,
-    1_000,
-    10_000,
-    100_000,
-    1_000_000,
-    4_000_000,
-    16_000_000,
-    32_000_000,
-    64_000_000,
-    128_000_000,
-    256_000_000,
+    10, 100, 1_000, 10_000, 100_000, 1_000_000, 4_000_000, 16_000_000,
+    32_000_000, 64_000_000, 128_000_000, 256_000_000,
   ];
   const sizes: number[] = args.sizes
     ? args.sizes.split(",").map((s: string) => parseInt(s.trim()))
@@ -331,30 +320,22 @@ if (import.meta.main) {
     const t = r.throughputBps;
     const l = r.latencyMs;
 
-    const msgs = `${fmtNum(m.q5)}│${fmtNum(m.avg)}│${fmtNum(m.q95)}│${
-      fmtNum(
-        m.q99,
-      )
-    }`;
-    const tput = `${fmtBytes(t.q5)}/s│${fmtBytes(t.avg)}/s│${
-      fmtBytes(
-        t.q95,
-      )
-    }/s│${fmtBytes(t.q99)}/s`;
-    const lat = `${fmtLat(l.q5)}│${fmtLat(l.avg)}│${fmtLat(l.q95)}│${
-      fmtLat(
-        l.q99,
-      )
-    }`;
+    const msgs = `${fmtNum(m.q5)}│${fmtNum(m.avg)}│${fmtNum(m.q95)}│${fmtNum(
+      m.q99,
+    )}`;
+    const tput = `${fmtBytes(t.q5)}/s│${fmtBytes(t.avg)}/s│${fmtBytes(
+      t.q95,
+    )}/s│${fmtBytes(t.q99)}/s`;
+    const lat = `${fmtLat(l.q5)}│${fmtLat(l.avg)}│${fmtLat(l.q95)}│${fmtLat(
+      l.q99,
+    )}`;
 
     console.log(
-      `│ ${fmtBytes(size).padEnd(10)} │ ${String(r.sent).padStart(4)}/${
-        String(
-          r.recv,
-        ).padEnd(
-          4,
-        )
-      } │ ${msgs.padEnd(21)} │ ${tput.padEnd(27)} │ ${lat.padEnd(28)} │`,
+      `│ ${fmtBytes(size).padEnd(10)} │ ${String(r.sent).padStart(4)}/${String(
+        r.recv,
+      ).padEnd(
+        4,
+      )} │ ${msgs.padEnd(21)} │ ${tput.padEnd(27)} │ ${lat.padEnd(28)} │`,
     );
   }
 

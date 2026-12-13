@@ -1,12 +1,13 @@
 // @ts-check
 import js from "@eslint/js";
+import { defineConfig } from "eslint/config";
 import eslintConfigPrettier from "eslint-config-prettier/flat";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 
-export default tseslint.config(
+export default defineConfig(
   {
-    ignores: ["dist/**", "coverage/**", "node_modules/**", "*.tgz"],
+    ignores: ["dist/**", "coverage/**", "*.tgz"],
   },
   js.configs.recommended,
   {
@@ -21,9 +22,8 @@ export default tseslint.config(
   {
     files: ["**/*.ts"],
     extends: [
-      ...tseslint.configs.recommendedTypeChecked,
-      ...tseslint.configs.strictTypeChecked,
-      ...tseslint.configs.stylisticTypeChecked,
+      tseslint.configs.strictTypeChecked,
+      tseslint.configs.stylisticTypeChecked,
     ],
     languageOptions: {
       // The library runs in the browser as well as in Node.js, so both sets of
