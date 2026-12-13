@@ -475,11 +475,26 @@ test("msgpack: negative zero and explicit float encoding", () => {
   assertEquals(toHexString(negZero32), "ca80000000");
   assert(Object.is(deserialize(negZero32), -0));
 
-  // Explicit addFloat32/addFloat64 always emit float formats, even for safe ints
+  // addFloat32/addFloat64 encode safe integers as MessagePack integers, while preserving -0 and fractional floats
   const s = new Serializer();
   s.addFloat32(42);
-  assertEquals(toHexString(s.getBufferView()), "ca42280000");
+  assertEquals(toHexString(s.getBufferView()), "2a");
   assertEquals(deserialize(s.getBufferView()), 42);
+
+  s.reset();
+  s.addFloat32(0);
+  assertEquals(toHexString(s.getBufferView()), "00");
+  assertEquals(deserialize(s.getBufferView()), 0);
+
+  s.reset();
+  s.addFloat32(-12);
+  assertEquals(toHexString(s.getBufferView()), "f4");
+  assertEquals(deserialize(s.getBufferView()), -12);
+
+  s.reset();
+  s.addFloat32(1.5);
+  assertEquals(toHexString(s.getBufferView()), "ca3fc00000");
+  assertEquals(deserialize(s.getBufferView()), 1.5);
 
   s.reset();
   s.addFloat32(-0);
@@ -488,8 +503,23 @@ test("msgpack: negative zero and explicit float encoding", () => {
 
   s.reset();
   s.addFloat64(42);
-  assertEquals(toHexString(s.getBufferView()), "cb4045000000000000");
+  assertEquals(toHexString(s.getBufferView()), "2a");
   assertEquals(deserialize(s.getBufferView()), 42);
+
+  s.reset();
+  s.addFloat64(0);
+  assertEquals(toHexString(s.getBufferView()), "00");
+  assertEquals(deserialize(s.getBufferView()), 0);
+
+  s.reset();
+  s.addFloat64(-12);
+  assertEquals(toHexString(s.getBufferView()), "f4");
+  assertEquals(deserialize(s.getBufferView()), -12);
+
+  s.reset();
+  s.addFloat64(1.5);
+  assertEquals(toHexString(s.getBufferView()), "cb3ff8000000000000");
+  assertEquals(deserialize(s.getBufferView()), 1.5);
 
   s.reset();
   s.addFloat64(-0);

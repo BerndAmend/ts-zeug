@@ -293,19 +293,29 @@ export class Serializer {
   }
 
   /**
-   * Adds a 32-bit IEEE 754 float (`float 32`) to the buffer.
+   * Adds a 32-bit float (`float 32`) to the buffer.
+   * Safe integers (except `-0`) are serialized as integers for efficiency.
    * @param num - The number to serialize
    */
   addFloat32(num: number): void {
+    if (Number.isSafeInteger(num) && !Object.is(num, -0)) {
+      this.addInt(num);
+      return;
+    }
     this.#addFormat(Formats.float_32);
     this.#writer.addFloat32(num);
   }
 
   /**
-   * Adds a 64-bit IEEE 754 float (`float 64`) to the buffer.
+   * Adds a 64-bit float (`float 64`) to the buffer.
+   * Safe integers (except `-0`) are serialized as integers for efficiency.
    * @param num - The number to serialize
    */
   addFloat64(num: number): void {
+    if (Number.isSafeInteger(num) && !Object.is(num, -0)) {
+      this.addInt(num);
+      return;
+    }
     this.#addFormat(Formats.float_64);
     this.#writer.addFloat64(num);
   }
