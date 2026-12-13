@@ -296,29 +296,52 @@ export type PacketIdentifier = Branded<number, "PacketIdentifier">;
 /** An MQTT user property key-value pair. */
 export type UserProperty = { key: string; value: string };
 
-const lengthCheckEncoder = /* @__PURE__ */ new TextEncoder();
+/**
+ * Computes the UTF-8 byte length of a string without allocating an encoded
+ * buffer. Unpaired surrogates are counted as 3 bytes (matching TextEncoder's
+ * U+FFFD replacement).
+ */
+function utf8ByteLength(input: string): number {
+  let bytes = 0;
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 
 /**
  * Rejects strings whose UTF-8 encoding exceeds the MQTT limit of 65535 bytes.
  * Up to 21845 UTF-16 code units the encoded size is guaranteed to fit (at most
- * three bytes per code unit), so the common short-topic path stays allocation
- * free.
+ * three bytes per code unit), so the common short-topic path stays O(1).
  */
 function checkEncodedLength(kind: string, input: string): void {
   if (
     input.length > 65535 ||
-    (input.length > 21_845 && lengthCheckEncoder.encode(input).length > 65535)
+    (input.length > 21_845 && utf8ByteLength(input) > 65535)
   ) {
     throw new Error(
-      `Invalid ${kind}: UTF-8 encoded length exceeds 65535 bytes input '${
-        input.slice(0, 64)
-      }…'`,
+      `Invalid ${kind}: UTF-8 encoded length exceeds 65535 bytes input '${input.slice(
+        0,
+        64,
+      )}…'`,
     );
   }
 }
-
-const unpairedSurrogate =
-  /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/;
 
 /**
  * Validates a string used in an MQTT UTF-8 Encoded String field.
@@ -334,7 +357,7 @@ export function assertValidMqttString(kind: string, input: string): void {
       `Invalid ${kind}: cannot contain the null character input '${input}'`,
     );
   }
-  if (unpairedSurrogate.test(input)) {
+  if (!input.isWellFormed()) {
     throw new Error(
       `Invalid ${kind}: cannot contain an unpaired surrogate input '${input}'`,
     );
@@ -395,6 +418,10 @@ export function asTopicFilter(input: string): TopicFilter {
     }
   }
 
+  if (!input.includes("#") && !input.includes("+")) {
+    return input as TopicFilter;
+  }
+
   const levels = input.split("/");
   for (let i = 0; i < levels.length; ++i) {
     const level = levels[i];
@@ -405,14 +432,10 @@ export function asTopicFilter(input: string): TopicFilter {
           `Invalid TopicFilter: '#' must only appear at the last level. Input: '${input}'`,
         );
       }
-    } else if (level === "+") {
-      // valid
-    } else {
-      if (level.includes("#") || level.includes("+")) {
-        throw new Error(
-          `Invalid TopicFilter: Wildcards must occupy an entire level. Input: '${input}'`,
-        );
-      }
+    } else if (level !== "+" && (level.includes("#") || level.includes("+"))) {
+      throw new Error(
+        `Invalid TopicFilter: Wildcards must occupy an entire level. Input: '${input}'`,
+      );
     }
   }
 

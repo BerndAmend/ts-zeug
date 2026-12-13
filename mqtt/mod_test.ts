@@ -17,6 +17,18 @@ function mustReadFixedHeader(r: DataReader): m.FixedHeader {
   return h;
 }
 
+function deserializeChunks(...chunks: Uint8Array[]): Promise<m.AllPacket[]> {
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+  return Array.fromAsync(
+    source.pipeThrough(new TransformStream(new m.DeserializeStream())),
+  );
+}
+
 // asTopic
 test("asTopic: valid topics", () => {
   m.asTopic("foo");
@@ -362,8 +374,9 @@ test("serialize/deserialize SubscribePacket", () => {
         topic: m.asTopicFilter("sensors/+/temp"),
         qos: m.QoS.At_least_once_delivery,
         no_local: true,
-        retain_handling: m.RetainHandling
-          .Do_not_send_retained_messages_at_the_time_of_the_subscribe,
+        retain_handling:
+          m.RetainHandling
+            .Do_not_send_retained_messages_at_the_time_of_the_subscribe,
         retain_as_published: true,
       },
       {
@@ -470,20 +483,8 @@ test("deserialize: reject invalid protocol name", () => {
   // CONNECT with protocol name "XXXX" instead of "MQTT"
   const r = new DataReader(
     new Uint8Array([
-      0x10,
-      0x0c,
-      0x00,
-      0x04,
-      0x58,
-      0x58,
-      0x58,
-      0x58,
-      0x05,
-      0x02,
-      0x00,
-      0x00,
-      0x00,
-      0x00,
+      0x10, 0x0c, 0x00, 0x04, 0x58, 0x58, 0x58, 0x58, 0x05, 0x02, 0x00, 0x00,
+      0x00, 0x00,
     ]),
   );
   const h = mustReadFixedHeader(r);
@@ -494,20 +495,8 @@ test("deserialize: reject invalid protocol version", () => {
   // CONNECT with protocol version 4 (MQTT 3.1.1)
   const r = new DataReader(
     new Uint8Array([
-      0x10,
-      0x0c,
-      0x00,
-      0x04,
-      0x4d,
-      0x51,
-      0x54,
-      0x54,
-      0x04,
-      0x02,
-      0x00,
-      0x00,
-      0x00,
-      0x00,
+      0x10, 0x0c, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x04, 0x02, 0x00, 0x00,
+      0x00, 0x00,
     ]),
   );
   const h = mustReadFixedHeader(r);
@@ -518,20 +507,8 @@ test("deserialize: reject CONNECT with reserved flag bit set", () => {
   // CONNECT with flags 0x03 (reserved bit 0 set)
   const r = new DataReader(
     new Uint8Array([
-      0x10,
-      0x0c,
-      0x00,
-      0x04,
-      0x4d,
-      0x51,
-      0x54,
-      0x54,
-      0x05,
-      0x03,
-      0x00,
-      0x00,
-      0x00,
-      0x00,
+      0x10, 0x0c, 0x00, 0x04, 0x4d, 0x51, 0x54, 0x54, 0x05, 0x03, 0x00, 0x00,
+      0x00, 0x00,
     ]),
   );
   const h = mustReadFixedHeader(r);
@@ -643,7 +620,7 @@ test("deserialize: reject reserved packet type", () => {
     m.deserializePacket(
       { type: m.ControlPacketType.Reserved, flags: 0, length: 0 },
       new DataReader(new Uint8Array()),
-    )
+    ),
   );
 });
 
@@ -888,7 +865,7 @@ test("serialize: reject authentication_data without authentication_method", () =
         properties: { authentication_data: data },
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeConnAckPacket(
@@ -897,7 +874,7 @@ test("serialize: reject authentication_data without authentication_method", () =
         properties: { authentication_data: data },
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeAuthPacket(
@@ -906,7 +883,7 @@ test("serialize: reject authentication_data without authentication_method", () =
         properties: { authentication_data: data },
       },
       w,
-    )
+    ),
   );
 });
 
@@ -920,7 +897,7 @@ test("serialize: reject ConnAck server_reference with wrong reason", () => {
         properties: { server_reference: "ref" },
       },
       w,
-    )
+    ),
   );
 });
 
@@ -936,7 +913,7 @@ test("serialize: enforce PUBLISH packet_identifier rules", () => {
         packet_identifier: 5 as m.PacketIdentifier,
       },
       w,
-    )
+    ),
   );
   // packet_identifier is required for QoS 1
   assertThrows(() =>
@@ -947,7 +924,7 @@ test("serialize: enforce PUBLISH packet_identifier rules", () => {
         qos: m.QoS.At_least_once_delivery,
       },
       w,
-    )
+    ),
   );
 });
 
@@ -961,7 +938,7 @@ test("serialize: reject Topic Alias 0", () => {
         properties: { topic_alias: 0 },
       },
       w,
-    )
+    ),
   );
 });
 
@@ -976,7 +953,7 @@ test("serialize: enforce maximum_packet_size including fixed header", () => {
         payload: "hello world",
       },
       w,
-    )
+    ),
   );
 });
 
@@ -1019,7 +996,7 @@ test("serialize: reject empty subscriptions / reason codes", () => {
         subscriptions: [],
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeSubAckPacket(
@@ -1029,7 +1006,7 @@ test("serialize: reject empty subscriptions / reason codes", () => {
         reason_codes: [],
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeUnsubscribePacket(
@@ -1039,7 +1016,7 @@ test("serialize: reject empty subscriptions / reason codes", () => {
         topic_filters: [],
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeUnsubAckPacket(
@@ -1049,7 +1026,7 @@ test("serialize: reject empty subscriptions / reason codes", () => {
         reason_codes: [],
       },
       w,
-    )
+    ),
   );
 });
 
@@ -1199,9 +1176,8 @@ test("the client batches publishes without committing aliases for failed packets
     );
     const writesBefore = writeCount;
     await Promise.all(
-      Array.from(
-        { length: 100 },
-        () => client.publish({ topic, payload: "bulk" }),
+      Array.from({ length: 100 }, () =>
+        client.publish({ topic, payload: "bulk" }),
       ),
     );
     assertEquals(writeCount - writesBefore, 1);
@@ -1218,7 +1194,7 @@ test("the client batches publishes without committing aliases for failed packets
         .map((packet) =>
           packet.type === m.ControlPacketType.Publish
             ? [packet.topic, packet.properties?.topic_alias]
-            : undefined
+            : undefined,
         ),
       [
         ["a", 1],
@@ -1230,12 +1206,10 @@ test("the client batches publishes without committing aliases for failed packets
       ],
     );
 
-    for (
-      const qos of [
-        m.QoS.At_least_once_delivery,
-        m.QoS.Exactly_once_delivery,
-      ]
-    ) {
+    for (const qos of [
+      m.QoS.At_least_once_delivery,
+      m.QoS.Exactly_once_delivery,
+    ]) {
       const publish = { topic, qos };
       const subscription = {
         subscriptions: [{ topic: m.asTopicFilter("a"), qos }],
@@ -1305,7 +1279,8 @@ test("MQTT properties write their variable length in an exact-size buffer", () =
   for (const size of [0, 127, 128, 16_384]) {
     const data = new Uint8Array(size).fill(0xa6);
     const writer = new m.Writer({
-      bufferSize: m.maxFixedHeaderSize +
+      bufferSize:
+        m.maxFixedHeaderSize +
         new m.Writer().lengthVariableByteInteger(size) +
         size,
       automaticallyExtendBuffer: false,
@@ -1316,11 +1291,8 @@ test("MQTT properties write their variable length in an exact-size buffer", () =
     const packet = writer.finalizeMessage(m.ControlPacketType.Publish, 0);
     const reader = new DataReader(packet);
     const header = mustReadFixedHeader(reader);
-    const prefix = size < 128
-      ? [size]
-      : size === 128
-      ? [0x80, 1]
-      : [0x80, 0x80, 1];
+    const prefix =
+      size < 128 ? [size] : size === 128 ? [0x80, 1] : [0x80, 0x80, 1];
     assertEquals(header.length, prefix.length + size);
     assertEquals([...reader.getUint8Array(prefix.length)], prefix);
     assertEquals(reader.getUint8Array(size), data);
@@ -1358,7 +1330,7 @@ test("the client rejects denied subscriptions and stops sending on a duplicate C
                 const reason_codes = packet.subscriptions.map((sub) =>
                   sub.topic === "allow"
                     ? m.SubAckReasonCode.Granted_QoS_0
-                    : m.SubAckReasonCode.Not_authorized
+                    : m.SubAckReasonCode.Not_authorized,
                 );
                 send?.(
                   m.serializeSubAckPacket(
@@ -1438,25 +1410,17 @@ test("the client rejects denied subscriptions and stops sending on a duplicate C
 });
 
 test("MQTT rejects truncated packets, invalid flags and trailing packet bytes", async () => {
-  function read(...chunks: Uint8Array[]) {
-    const source = new ReadableStream<Uint8Array>({
-      start(controller) {
-        for (const chunk of chunks) controller.enqueue(chunk);
-        controller.close();
-      },
-    });
-    return Array.fromAsync(
-      source.pipeThrough(new TransformStream(new m.DeserializeStream())),
-    );
-  }
   await assertRejects(
-    () => read(Uint8Array.of(0xd0)),
+    () => deserializeChunks(Uint8Array.of(0xd0)),
     Error,
     "Incomplete MQTT packet",
   );
-  await assertRejects(() => read(Uint8Array.of(0xd0, 0x01, 0x00)), Error);
   await assertRejects(
-    () => read(Uint8Array.of(0x21, 0x03, 0x00, 0x00, 0x00)),
+    () => deserializeChunks(Uint8Array.of(0xd0, 0x01, 0x00)),
+    Error,
+  );
+  await assertRejects(
+    () => deserializeChunks(Uint8Array.of(0x21, 0x03, 0x00, 0x00, 0x00)),
     Error,
   );
 });
@@ -1883,22 +1847,22 @@ test("serialize/deserialize: maximum_packet_size accepts full uint32 range", () 
   }
 
   assertThrows(() =>
-    m.serializeConnectPacket({ properties: { maximum_packet_size: 0 } }, w)
+    m.serializeConnectPacket({ properties: { maximum_packet_size: 0 } }, w),
   );
   assertThrows(() =>
     m.serializeConnectPacket(
       { properties: { maximum_packet_size: 0x1_0000_0000 } },
       w,
-    )
+    ),
   );
   assertThrows(() =>
-    m.serializeConnAckPacket({ properties: { maximum_packet_size: 0 } }, w)
+    m.serializeConnAckPacket({ properties: { maximum_packet_size: 0 } }, w),
   );
   assertThrows(() =>
     m.serializeConnAckPacket(
       { properties: { maximum_packet_size: 0x1_0000_0000 } },
       w,
-    )
+    ),
   );
 });
 
@@ -1934,20 +1898,8 @@ test("deserialize: AUTH rejects omitted property length and missing auth method"
   });
 
   // Remaining Length = 1 (Reason Code without Property Length) is Malformed_Packet.
-  const readStream = (bytes: Uint8Array) => {
-    const source = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(bytes);
-        controller.close();
-      },
-    });
-    return Array.fromAsync(
-      source.pipeThrough(new TransformStream(new m.DeserializeStream())),
-    );
-  };
-
   try {
-    await readStream(Uint8Array.of(0xf0, 0x01, 0x18));
+    await deserializeChunks(Uint8Array.of(0xf0, 0x01, 0x18));
     assert(false, "expected AUTH remaining length 1 to fail");
   } catch (err) {
     assert(err instanceof m.MqttProtocolError);
@@ -1956,7 +1908,7 @@ test("deserialize: AUTH rejects omitted property length and missing auth method"
 
   // AUTH with Authentication Data (0x16) and no Authentication Method (0x15) is Protocol_Error.
   try {
-    await readStream(
+    await deserializeChunks(
       Uint8Array.of(0xf0, 0x06, 0x18, 0x04, 0x16, 0x00, 0x01, 0xaa),
     );
     assert(false, "expected AUTH data without method to fail");
@@ -1999,16 +1951,8 @@ test("DeserializeStream: distinguishes Protocol_Error, Topic_Alias_invalid, and 
     bytes: Uint8Array,
     expected: m.DisconnectReasonCode,
   ) {
-    const source = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(bytes);
-        controller.close();
-      },
-    });
     try {
-      await Array.fromAsync(
-        source.pipeThrough(new TransformStream(new m.DeserializeStream())),
-      );
+      await deserializeChunks(bytes);
       assert(false, `expected error with reason 0x${expected.toString(16)}`);
     } catch (err) {
       assert(err instanceof m.MqttProtocolError);
@@ -2236,7 +2180,7 @@ test("serialize/deserialize: empty string properties preserved in CONNACK and DI
         properties: { server_reference: "" },
       },
       w,
-    )
+    ),
   );
 
   const disconnect: m.DisconnectPacket = {
@@ -2257,7 +2201,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
   for (const badFlags of [-1, 16, 1.5, Number.NaN]) {
     w.beginMessage();
     assertThrows(() =>
-      w.finalizeMessage(m.ControlPacketType.PingReq, badFlags)
+      w.finalizeMessage(m.ControlPacketType.PingReq, badFlags),
     );
     w.beginMessage();
     assertThrows(() =>
@@ -2265,7 +2209,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         m.ControlPacketType.Publish,
         badFlags,
         new Uint8Array(1),
-      )
+      ),
     );
   }
 
@@ -2273,13 +2217,13 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
   for (const badQos of [-1, 3, 4, 1.5]) {
     const qos = badQos as unknown as m.QoS;
     assertThrows(() =>
-      m.serializeConnectPacket({ will: { topic: m.asTopic("a"), qos } }, w)
+      m.serializeConnectPacket({ will: { topic: m.asTopic("a"), qos } }, w),
     );
     assertThrows(() =>
       m.serializePublishPacket(
         { topic: m.asTopic("a"), qos, packet_identifier: pid },
         w,
-      )
+      ),
     );
     assertThrows(() =>
       m.serializeSubscribePacket(
@@ -2288,7 +2232,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
           subscriptions: [{ topic: m.asTopicFilter("a"), qos }],
         },
         w,
-      )
+      ),
     );
   }
 
@@ -2304,7 +2248,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
           },
         },
         w,
-      )
+      ),
     );
     assertThrows(() =>
       m.serializePublishPacket(
@@ -2313,7 +2257,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
           properties: { payload_format_indicator: pfi },
         },
         w,
-      )
+      ),
     );
   }
 
@@ -2322,7 +2266,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
     m.serializeConnAckPacket(
       { connect_reason_code: 0x05 as unknown as m.ConnectReasonCode },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializePubAckPacket(
@@ -2331,7 +2275,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         reason_code: 0x05 as unknown as m.PubAckReasonCode,
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializePubRecPacket(
@@ -2340,7 +2284,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         reason_code: 0x05 as unknown as m.PubRecReasonCode,
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializePubRelPacket(
@@ -2349,7 +2293,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         reason_code: 0x05 as unknown as m.PubRelReasonCode,
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializePubCompPacket(
@@ -2358,7 +2302,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         reason_code: 0x05 as unknown as m.PubCompReasonCode,
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeSubAckPacket(
@@ -2367,7 +2311,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         reason_codes: [0x05 as unknown as m.SubAckReasonCode],
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeUnsubAckPacket(
@@ -2376,24 +2320,24 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         reason_codes: [0x05 as unknown as m.UnsubAckReasonCode],
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeDisconnectPacket(
       { reason_code: 0x05 as unknown as m.DisconnectReasonCode },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeAuthPacket(
       { reason_code: 0x05 as unknown as m.AuthReasonCode },
       w,
-    )
+    ),
   );
 
   // Topics & filters validated with asTopic / asTopicFilter
   assertThrows(() =>
-    m.serializeConnectPacket({ will: { topic: "a/+" as m.Topic } }, w)
+    m.serializeConnectPacket({ will: { topic: "a/+" as m.Topic } }, w),
   );
   assertThrows(() =>
     m.serializeConnectPacket(
@@ -2404,7 +2348,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         },
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializePublishPacket(
@@ -2413,7 +2357,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         properties: { response_topic: "a/+" as m.Topic },
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeSubscribePacket(
@@ -2422,7 +2366,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         subscriptions: [{ topic: "a/#/b" as m.TopicFilter }],
       },
       w,
-    )
+    ),
   );
   assertThrows(() =>
     m.serializeUnsubscribePacket(
@@ -2431,7 +2375,7 @@ test("serialize: validates flags, QoS, payload_format_indicator, reason codes, t
         topic_filters: ["a/#/b" as m.TopicFilter],
       },
       w,
-    )
+    ),
   );
 
   // serialize() PingReq / PingResp check maximumPacketSize and return fresh copies
@@ -2515,13 +2459,13 @@ test("deserializeDisconnectPacket and deserializeAuthPacket enforce framing on m
   // Trailing byte inside DISCONNECT length is rejected.
   const badDc = new DataReader(Uint8Array.of(0xe0, 0x03, 0x00, 0x00, 0xff));
   assertThrows(() =>
-    m.deserializeDisconnectPacket(mustReadFixedHeader(badDc), badDc)
+    m.deserializeDisconnectPacket(mustReadFixedHeader(badDc), badDc),
   );
 
   // Trailing byte inside AUTH length is rejected.
   const badAuth = new DataReader(Uint8Array.of(0xf0, 0x03, 0x00, 0x00, 0xff));
   assertThrows(() =>
-    m.deserializeAuthPacket(mustReadFixedHeader(badAuth), badAuth)
+    m.deserializeAuthPacket(mustReadFixedHeader(badAuth), badAuth),
   );
 });
 
@@ -2529,4 +2473,57 @@ test("PayloadFormatIndicator is a runtime enum", () => {
   assertEquals(typeof m.PayloadFormatIndicator, "object");
   assertEquals(m.PayloadFormatIndicator.Binary, 0);
   assertEquals(m.PayloadFormatIndicator.UTF8, 1);
+});
+
+test("assertValidMqttString validates UTF-8 byte length and surrogates", () => {
+  // Valid 2-byte, 3-byte, and 4-byte (surrogate pair) characters within 65535 bytes
+  m.assertValidMqttString("string", "é".repeat(32_767)); // 65534 UTF-8 bytes
+  m.assertValidMqttString("string", "€".repeat(21_845)); // 65535 UTF-8 bytes
+  m.assertValidMqttString("string", "😀".repeat(16_383)); // 65532 UTF-8 bytes
+
+  // Exceeding 65535 UTF-8 bytes with <= 65535 UTF-16 code units
+  assertThrows(
+    () => {
+      m.assertValidMqttString("string", "é".repeat(32_768));
+    },
+    Error,
+    "65535",
+  );
+  assertThrows(
+    () => {
+      m.assertValidMqttString("string", "€".repeat(21_846));
+    },
+    Error,
+    "65535",
+  );
+  assertThrows(
+    () => {
+      m.assertValidMqttString("string", "😀".repeat(16_384));
+    },
+    Error,
+    "65535",
+  );
+
+  // Unpaired high and low surrogates
+  assertThrows(
+    () => {
+      m.assertValidMqttString("string", "\ud800");
+    },
+    Error,
+    "unpaired surrogate",
+  );
+  assertThrows(
+    () => {
+      m.assertValidMqttString("string", "\udfff");
+    },
+    Error,
+    "unpaired surrogate",
+  );
+  assertThrows(
+    () => {
+      m.assertValidMqttString("string", "a\ud800b");
+    },
+    Error,
+    "unpaired surrogate",
+  );
 });

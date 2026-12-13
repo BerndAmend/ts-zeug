@@ -25,26 +25,21 @@ import {
   type PacketIdentifier,
   PayloadFormatIndicator,
   Property,
-  type PubAckPacket,
   PubAckReasonCode,
-  type PubCompPacket,
   PubCompReasonCode,
   type PublishPacket,
-  type PubRecPacket,
   PubRecReasonCode,
-  type PubRelPacket,
   PubRelReasonCode,
   QoS,
   RetainHandling,
   type Seconds,
-  type SubAckPacket,
   SubAckReasonCode,
   type SubscribePacket,
   type Topic,
   type TopicFilter,
-  type UnsubAckPacket,
   UnsubAckReasonCode,
   type UnsubscribePacket,
+  type UserProperty,
 } from "./packets.ts";
 
 function readVariableByteInteger(reader: DataReader): number;
@@ -65,15 +60,10 @@ function readVariableByteInteger(
   // byte would make a malformed header indistinguishable from an incomplete
   // one, and streaming consumers could then wait forever.
   for (let byteIndex = 0; byteIndex < 4; byteIndex++) {
-    let encodedByte: number;
-    try {
-      encodedByte = reader.getUint8();
-    } catch (e) {
-      if (gracefullyHandleIncompleteNumbers) {
-        return undefined;
-      }
-      throw e;
+    if (gracefullyHandleIncompleteNumbers && !reader.hasMoreData) {
+      return undefined;
     }
+    const encodedByte = reader.getUint8();
 
     value += (encodedByte & 127) * multiplier;
 
@@ -85,13 +75,47 @@ function readVariableByteInteger(
       return value;
     }
 
-    if (byteIndex === 3) {
-      throw new Error("Malformed Variable Byte Integer");
-    }
     multiplier *= 128;
   }
 
   throw new Error("Malformed Variable Byte Integer");
+}
+
+function assertFlags(
+  fixedHeader: FixedHeader,
+  expected: number,
+  packetName: string,
+): void {
+  if (fixedHeader.flags !== expected) {
+    throw new Error(
+      `Invalid flags for ${packetName} packet: ${fixedHeader.flags}, expected ${
+        expected === 0 ? "0" : `0b${expected.toString(2).padStart(4, "0")}`
+      }`,
+    );
+  }
+}
+
+function assertAuthProperties(
+  props: AllProperties | undefined,
+  packetName: string,
+): void {
+  if (
+    props?.authentication_data !== undefined &&
+    props.authentication_method === undefined
+  ) {
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
+      `${packetName} Authentication Data requires an Authentication Method`,
+    );
+  }
+}
+
+function readBooleanProperty(r: DataReader, name: string): boolean {
+  const value = r.getUint8();
+  if (value > 1) {
+    throw new Error(`Invalid ${name}: ${value}`);
+  }
+  return value !== 0;
 }
 
 function enumValue<T extends number>(
@@ -392,9 +416,10 @@ function readProperties(
         if (value !== 0 && value !== 1) {
           throw new Error(`Invalid Payload Format Indicator: ${value}`);
         }
-        ret.payload_format_indicator = value === 0
-          ? PayloadFormatIndicator.Binary
-          : PayloadFormatIndicator.UTF8;
+        ret.payload_format_indicator =
+          value === 0
+            ? PayloadFormatIndicator.Binary
+            : PayloadFormatIndicator.UTF8;
         break;
       }
       case Property.Message_Expiry_Interval:
@@ -436,25 +461,21 @@ function readProperties(
       case Property.Authentication_Data:
         ret.authentication_data = readBinaryData(r);
         break;
-      case Property.Request_Problem_Information: {
-        const value = r.getUint8();
-        if (value > 1) {
-          throw new Error(`Invalid Request Problem Information: ${value}`);
-        }
-        ret.request_problem_information = value !== 0;
+      case Property.Request_Problem_Information:
+        ret.request_problem_information = readBooleanProperty(
+          r,
+          "Request Problem Information",
+        );
         break;
-      }
       case Property.Will_Delay_Interval:
         ret.will_delay_interval = r.getUint32() as Seconds;
         break;
-      case Property.Request_Response_Information: {
-        const value = r.getUint8();
-        if (value > 1) {
-          throw new Error(`Invalid Request Response Information: ${value}`);
-        }
-        ret.request_response_information = value !== 0;
+      case Property.Request_Response_Information:
+        ret.request_response_information = readBooleanProperty(
+          r,
+          "Request Response Information",
+        );
         break;
-      }
       case Property.Response_Information:
         ret.response_information = readUTF8String(r);
         break;
@@ -497,21 +518,16 @@ function readProperties(
             `Invalid Maximum QoS: ${value}`,
           );
         }
-        const maximumQos = enumValue(QoS, value);
-        if (value > 1 || maximumQos === undefined) {
+        if (value > 1) {
           throw new Error(`Invalid Maximum QoS: ${value}`);
         }
-        ret.maximum_QoS = maximumQos;
+        ret.maximum_QoS =
+          value === 0 ? QoS.At_most_once_delivery : QoS.At_least_once_delivery;
         break;
       }
-      case Property.Retain_Available: {
-        const value = r.getUint8();
-        if (value > 1) {
-          throw new Error(`Invalid Retain Available: ${value}`);
-        }
-        ret.retain_available = value === 1;
+      case Property.Retain_Available:
+        ret.retain_available = readBooleanProperty(r, "Retain Available");
         break;
-      }
       case Property.User_Property:
         ret.user_properties ??= [];
         ret.user_properties.push({
@@ -530,32 +546,24 @@ function readProperties(
         ret.maximum_packet_size = value;
         break;
       }
-      case Property.Wildcard_Subscription_Available: {
-        const value = r.getUint8();
-        if (value > 1) {
-          throw new Error(`Invalid Wildcard Subscription Available: ${value}`);
-        }
-        ret.wildcard_subscription_available = value !== 0;
+      case Property.Wildcard_Subscription_Available:
+        ret.wildcard_subscription_available = readBooleanProperty(
+          r,
+          "Wildcard Subscription Available",
+        );
         break;
-      }
-      case Property.Subscription_Identifier_Available: {
-        const value = r.getUint8();
-        if (value > 1) {
-          throw new Error(
-            `Invalid Subscription Identifier Available: ${value}`,
-          );
-        }
-        ret.subscription_identifiers_available = value !== 0;
+      case Property.Subscription_Identifier_Available:
+        ret.subscription_identifiers_available = readBooleanProperty(
+          r,
+          "Subscription Identifier Available",
+        );
         break;
-      }
-      case Property.Shared_Subscription_Available: {
-        const value = r.getUint8();
-        if (value > 1) {
-          throw new Error(`Invalid Shared Subscription Available: ${value}`);
-        }
-        ret.shared_subscription_available = value !== 0;
+      case Property.Shared_Subscription_Available:
+        ret.shared_subscription_available = readBooleanProperty(
+          r,
+          "Shared Subscription Available",
+        );
         break;
-      }
       default: {
         const unhandled: never = id;
         throw new Error(
@@ -576,11 +584,7 @@ function deserializeConnectPacket(
   r: DataReader,
   options?: PublishDeserializeOptions,
 ): ConnectPacket {
-  if (fixedHeader.flags !== 0) {
-    throw new Error(
-      `Invalid flags for Connect packet: ${fixedHeader.flags}, expected 0`,
-    );
-  }
+  assertFlags(fixedHeader, 0, "Connect");
   const ret: ConnectPacket = {
     type: ControlPacketType.Connect,
   };
@@ -632,15 +636,7 @@ function deserializeConnectPacket(
   if (props !== undefined) {
     ret.properties = props;
   }
-  if (
-    props?.authentication_data !== undefined &&
-    props.authentication_method === undefined
-  ) {
-    throw new MqttProtocolError(
-      DisconnectReasonCode.Protocol_Error,
-      "CONNECT Authentication Data requires an Authentication Method",
-    );
-  }
+  assertAuthProperties(props, "CONNECT");
 
   // 3.1.3 Payload https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901058
   ret.client_id = readUTF8String(r) as ClientID;
@@ -691,11 +687,7 @@ function deserializeConnAckPacket(
   fixedHeader: FixedHeader,
   r: DataReader,
 ): ConnAckPacket {
-  if (fixedHeader.flags !== 0) {
-    throw new Error(
-      `Invalid flags for ConnAck packet: ${fixedHeader.flags}, expected 0`,
-    );
-  }
+  assertFlags(fixedHeader, 0, "ConnAck");
   const ret: ConnAckPacket = {
     type: ControlPacketType.ConnAck,
   };
@@ -706,11 +698,11 @@ function deserializeConnAckPacket(
   if (acknowledgeFlags > 1) {
     throw new Error(`Invalid Connect Acknowledge Flags: ${acknowledgeFlags}`);
   }
-  const connectReasonValue = r.getUint8();
-  const connectReason = enumValue(ConnectReasonCode, connectReasonValue);
-  if (connectReason === undefined) {
-    throw new Error(`Invalid Connect Reason Code: ${connectReasonValue}`);
-  }
+  const connectReason = readReasonCode<ConnectReasonCode>(
+    r,
+    ConnectReasonCode,
+    "CONNACK",
+  );
   // [MQTT-3.2.2-4] Session Present must be 0 for a non-success reason code.
   if (acknowledgeFlags === 1 && connectReason !== ConnectReasonCode.Success) {
     throw new MqttProtocolError(
@@ -725,15 +717,7 @@ function deserializeConnAckPacket(
   if (props !== undefined) {
     ret.properties = props;
   }
-  if (
-    props?.authentication_data !== undefined &&
-    props.authentication_method === undefined
-  ) {
-    throw new MqttProtocolError(
-      DisconnectReasonCode.Protocol_Error,
-      "CONNACK Authentication Data requires an Authentication Method",
-    );
-  }
+  assertAuthProperties(props, "CONNACK");
 
   return ret;
 }
@@ -787,7 +771,7 @@ function deserializePublishPacket(
     topic,
   };
 
-  if (fixedHeader.flags & 0b1000) {
+  if (dup) {
     ret.dup = true;
   }
 
@@ -806,58 +790,67 @@ function deserializePublishPacket(
 
   const remainingSize = r.remainingSize;
   if (remainingSize > 0) {
-    switch (options ?? PublishDeserializeOptions.PayloadFormatIndicator) {
-      case PublishDeserializeOptions.PayloadFormatIndicator:
-        if (props?.payload_format_indicator === PayloadFormatIndicator.UTF8) {
-          try {
-            ret.payload = r.getUTF8String(remainingSize);
-          } catch {
-            ret.payload = r.getDataReader(remainingSize);
-          }
-        } else {
-          ret.payload = r.getDataReader(remainingSize);
-        }
-        break;
-      case PublishDeserializeOptions.UTF8String:
-        try {
-          ret.payload = r.getUTF8String(remainingSize);
-        } catch {
-          ret.payload = r.getDataReader(remainingSize);
-        }
-        break;
-      case PublishDeserializeOptions.DataReader:
+    const mode = options ?? PublishDeserializeOptions.PayloadFormatIndicator;
+    if (
+      mode === PublishDeserializeOptions.UTF8String ||
+      (mode === PublishDeserializeOptions.PayloadFormatIndicator &&
+        props?.payload_format_indicator === PayloadFormatIndicator.UTF8)
+    ) {
+      try {
+        ret.payload = r.getUTF8String(remainingSize);
+      } catch {
         ret.payload = r.getDataReader(remainingSize);
-        break;
-      case PublishDeserializeOptions.Uint8Array:
-        ret.payload = r.getUint8Array(remainingSize);
-        break;
+      }
+    } else if (mode === PublishDeserializeOptions.Uint8Array) {
+      ret.payload = r.getUint8Array(remainingSize);
+    } else {
+      ret.payload = r.getDataReader(remainingSize);
     }
   }
   return ret;
 }
 
-/**
- * 3.4 Deserializes a PUBACK packet.
- * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901121}
- */
-function deserializePubAckPacket(
+function deserializePubResponsePacket<
+  TType extends
+    | ControlPacketType.PubAck
+    | ControlPacketType.PubRec
+    | ControlPacketType.PubRel
+    | ControlPacketType.PubComp,
+  TReason extends number,
+>(
   fixedHeader: FixedHeader,
   r: DataReader,
-): PubAckPacket {
-  if (fixedHeader.flags !== 0) {
-    throw new Error(
-      `Invalid flags for PubAck packet: ${fixedHeader.flags}, expected 0`,
-    );
-  }
-  const ret: PubAckPacket = {
-    type: ControlPacketType.PubAck,
+  type: TType,
+  expectedFlags: number,
+  name: string,
+  reasonCodes: Record<string, TReason | string>,
+): {
+  type: TType;
+  packet_identifier: PacketIdentifier;
+  reason_code?: TReason;
+  properties?: {
+    reason_string?: string;
+    user_properties?: UserProperty[];
+  };
+} {
+  assertFlags(fixedHeader, expectedFlags, name);
+  const ret: {
+    type: TType;
+    packet_identifier: PacketIdentifier;
+    reason_code?: TReason;
+    properties?: {
+      reason_string?: string;
+      user_properties?: UserProperty[];
+    };
+  } = {
+    type,
     packet_identifier: readPacketIdentifier(r),
   };
   if (r.hasMoreData) {
-    ret.reason_code = readReasonCode<PubAckReasonCode>(
+    ret.reason_code = readReasonCode<TReason>(
       r,
-      PubAckReasonCode,
-      "PUBACK",
+      reasonCodes,
+      name.toUpperCase(),
     );
     const props = readProperties(r, undefined, AckProperties);
     if (props !== undefined) {
@@ -867,96 +860,56 @@ function deserializePubAckPacket(
   return ret;
 }
 
-/**
- * 3.5 Deserializes a PUBREC packet.
- * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc384800421}
- */
-function deserializePubRecPacket(
+function deserializeAckListPacket<
+  TType extends ControlPacketType.SubAck | ControlPacketType.UnsubAck,
+  TReason extends number,
+>(
   fixedHeader: FixedHeader,
   r: DataReader,
-): PubRecPacket {
-  if (fixedHeader.flags !== 0) {
-    throw new Error(
-      `Invalid flags for PubRec packet: ${fixedHeader.flags}, expected 0`,
-    );
-  }
-  const ret: PubRecPacket = {
-    type: ControlPacketType.PubRec,
-    packet_identifier: readPacketIdentifier(r),
+  type: TType,
+  name: string,
+  reasonCodes: Record<string, TReason | string>,
+): {
+  type: TType;
+  packet_identifier: PacketIdentifier;
+  reason_codes: TReason[];
+  properties?: {
+    reason_string?: string;
+    user_properties?: UserProperty[];
   };
-  if (r.hasMoreData) {
-    ret.reason_code = readReasonCode<PubRecReasonCode>(
-      r,
-      PubRecReasonCode,
-      "PUBREC",
-    );
-    const props = readProperties(r, undefined, AckProperties);
-    if (props !== undefined) {
-      ret.properties = props;
-    }
-  }
-  return ret;
-}
+} {
+  assertFlags(fixedHeader, 0, name);
+  const ret: {
+    type: TType;
+    packet_identifier: PacketIdentifier;
+    reason_codes: TReason[];
+    properties?: {
+      reason_string?: string;
+      user_properties?: UserProperty[];
+    };
+  } = {
+    type,
+    packet_identifier: readPacketIdentifier(r),
+    reason_codes: [],
+  };
 
-/**
- * 3.6 Deserializes a PUBREL packet.
- * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc384800426}
- */
-function deserializePubRelPacket(
-  fixedHeader: FixedHeader,
-  r: DataReader,
-): PubRelPacket {
-  if (fixedHeader.flags !== 0b0010) {
-    throw new Error(
-      `Invalid flags for PubRel packet: ${fixedHeader.flags}, expected 0b0010`,
-    );
+  const props = readProperties(r, undefined, AckProperties, true);
+  if (props !== undefined) {
+    ret.properties = props;
   }
-  const ret: PubRelPacket = {
-    type: ControlPacketType.PubRel,
-    packet_identifier: readPacketIdentifier(r),
-  };
-  if (r.hasMoreData) {
-    ret.reason_code = readReasonCode<PubRelReasonCode>(
-      r,
-      PubRelReasonCode,
-      "PUBREL",
-    );
-    const props = readProperties(r, undefined, AckProperties);
-    if (props !== undefined) {
-      ret.properties = props;
-    }
-  }
-  return ret;
-}
 
-/**
- * 3.7 Deserializes a PUBCOMP packet.
- * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc511988628}
- */
-function deserializePubCompPacket(
-  fixedHeader: FixedHeader,
-  r: DataReader,
-): PubCompPacket {
-  if (fixedHeader.flags !== 0) {
-    throw new Error(
-      `Invalid flags for PubComp packet: ${fixedHeader.flags}, expected 0`,
+  const upperName = name.toUpperCase();
+  while (r.hasMoreData) {
+    ret.reason_codes.push(readReasonCode<TReason>(r, reasonCodes, upperName));
+  }
+
+  if (ret.reason_codes.length === 0) {
+    throw new MqttProtocolError(
+      DisconnectReasonCode.Protocol_Error,
+      `${name} must contain at least one reason code`,
     );
   }
-  const ret: PubCompPacket = {
-    type: ControlPacketType.PubComp,
-    packet_identifier: readPacketIdentifier(r),
-  };
-  if (r.hasMoreData) {
-    ret.reason_code = readReasonCode<PubCompReasonCode>(
-      r,
-      PubCompReasonCode,
-      "PUBCOMP",
-    );
-    const props = readProperties(r, undefined, AckProperties);
-    if (props !== undefined) {
-      ret.properties = props;
-    }
-  }
+
   return ret;
 }
 
@@ -968,11 +921,7 @@ function deserializeSubscribePacket(
   fixedHeader: FixedHeader,
   r: DataReader,
 ): SubscribePacket {
-  if (fixedHeader.flags !== 0b0010) {
-    throw new Error(
-      `Invalid flags for Subscribe packet: ${fixedHeader.flags}, expected 0b0010`,
-    );
-  }
+  assertFlags(fixedHeader, 0b0010, "Subscribe");
 
   const ret: SubscribePacket = {
     type: ControlPacketType.Subscribe,
@@ -1054,7 +1003,7 @@ function deserializeSubscribePacket(
 
     if (
       retain_handling !==
-        RetainHandling.Send_retained_messages_at_the_time_of_the_subscribe
+      RetainHandling.Send_retained_messages_at_the_time_of_the_subscribe
     ) {
       subscription.retain_handling = retain_handling;
     }
@@ -1075,47 +1024,6 @@ function deserializeSubscribePacket(
 }
 
 /**
- * 3.9 Deserializes a SUBACK packet.
- * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901171}
- */
-function deserializeSubAckPacket(
-  fixedHeader: FixedHeader,
-  r: DataReader,
-): SubAckPacket {
-  if (fixedHeader.flags !== 0) {
-    throw new Error(
-      `Invalid flags for SubAck packet: ${fixedHeader.flags}, expected 0`,
-    );
-  }
-  const ret: SubAckPacket = {
-    type: ControlPacketType.SubAck,
-    packet_identifier: readPacketIdentifier(r),
-    reason_codes: [],
-  };
-
-  const props = readProperties(r, undefined, AckProperties, true);
-  if (props !== undefined) {
-    ret.properties = props;
-  }
-
-  while (r.hasMoreData) {
-    ret.reason_codes.push(
-      readReasonCode<SubAckReasonCode>(r, SubAckReasonCode, "SUBACK"),
-    );
-  }
-
-  if (ret.reason_codes.length === 0) {
-    // [MQTT-3.9.3-2] A SUBACK must contain at least one reason code.
-    throw new MqttProtocolError(
-      DisconnectReasonCode.Protocol_Error,
-      "SubAck must contain at least one reason code",
-    );
-  }
-
-  return ret;
-}
-
-/**
  * 3.10 Deserializes an UNSUBSCRIBE packet.
  * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901179}
  */
@@ -1123,11 +1031,7 @@ function deserializeUnsubscribePacket(
   fixedHeader: FixedHeader,
   r: DataReader,
 ): UnsubscribePacket {
-  if (fixedHeader.flags !== 0b0010) {
-    throw new Error(
-      `Invalid flags for Unsubscribe packet: ${fixedHeader.flags}, expected 0b0010`,
-    );
-  }
+  assertFlags(fixedHeader, 0b0010, "Unsubscribe");
   const ret: UnsubscribePacket = {
     type: ControlPacketType.Unsubscribe,
     packet_identifier: readPacketIdentifier(r),
@@ -1155,56 +1059,11 @@ function deserializeUnsubscribePacket(
   return ret;
 }
 
-/**
- * 3.11 Deserializes an UNSUBACK packet.
- * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901187}
- */
-function deserializeUnsubAckPacket(
-  fixedHeader: FixedHeader,
-  r: DataReader,
-): UnsubAckPacket {
-  if (fixedHeader.flags !== 0) {
-    throw new Error(
-      `Invalid flags for UnsubAck packet: ${fixedHeader.flags}, expected 0`,
-    );
-  }
-  const ret: UnsubAckPacket = {
-    type: ControlPacketType.UnsubAck,
-    packet_identifier: readPacketIdentifier(r),
-    reason_codes: [],
-  };
-
-  const props = readProperties(r, undefined, AckProperties, true);
-  if (props !== undefined) {
-    ret.properties = props;
-  }
-
-  while (r.hasMoreData) {
-    ret.reason_codes.push(
-      readReasonCode<UnsubAckReasonCode>(r, UnsubAckReasonCode, "UNSUBACK"),
-    );
-  }
-
-  if (ret.reason_codes.length === 0) {
-    // [MQTT-3.11.3-2] An UNSUBACK must contain at least one reason code.
-    throw new MqttProtocolError(
-      DisconnectReasonCode.Protocol_Error,
-      "UnsubAck must contain at least one reason code",
-    );
-  }
-
-  return ret;
-}
-
 function deserializeDisconnectPayload(
   fixedHeader: FixedHeader,
   r: DataReader,
 ): DisconnectPacket {
-  if (fixedHeader.flags !== 0) {
-    throw new Error(
-      `Invalid flags for Disconnect packet: ${fixedHeader.flags}, expected 0`,
-    );
-  }
+  assertFlags(fixedHeader, 0, "Disconnect");
   const ret: DisconnectPacket = {
     type: ControlPacketType.Disconnect,
   };
@@ -1227,16 +1086,13 @@ function deserializeDisconnectPayload(
   return ret;
 }
 
-/**
- * 3.14 Deserializes a DISCONNECT packet.
- * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901205}
- */
-export function deserializeDisconnectPacket(
+function withFramedReader<T>(
   fixedHeader: FixedHeader,
   reader: DataReader,
-): DisconnectPacket {
+  parse: (fixedHeader: FixedHeader, r: DataReader) => T,
+): T {
   const r = reader.getDataReader(fixedHeader.length);
-  const packet = deserializeDisconnectPayload(fixedHeader, r);
+  const packet = parse(fixedHeader, r);
   if (r.hasMoreData) {
     throw new Error(
       `Malformed ${fixedHeader.type} packet: ${r.remainingSize} unexpected trailing byte(s)`,
@@ -1245,15 +1101,22 @@ export function deserializeDisconnectPacket(
   return packet;
 }
 
+/**
+ * 3.14 Deserializes a DISCONNECT packet.
+ * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901205}
+ */
+export function deserializeDisconnectPacket(
+  fixedHeader: FixedHeader,
+  reader: DataReader,
+): DisconnectPacket {
+  return withFramedReader(fixedHeader, reader, deserializeDisconnectPayload);
+}
+
 function deserializeAuthPayload(
   fixedHeader: FixedHeader,
   r: DataReader,
 ): AuthPacket {
-  if (fixedHeader.flags !== 0) {
-    throw new Error(
-      `Invalid flags for Auth packet: ${fixedHeader.flags}, expected 0`,
-    );
-  }
+  assertFlags(fixedHeader, 0, "Auth");
   const ret: AuthPacket = {
     type: ControlPacketType.Auth,
   };
@@ -1269,15 +1132,7 @@ function deserializeAuthPayload(
   if (props !== undefined) {
     ret.properties = props;
   }
-  if (
-    props?.authentication_data !== undefined &&
-    props.authentication_method === undefined
-  ) {
-    throw new MqttProtocolError(
-      DisconnectReasonCode.Protocol_Error,
-      "AUTH Authentication Data requires an Authentication Method",
-    );
-  }
+  assertAuthProperties(props, "AUTH");
 
   return ret;
 }
@@ -1290,15 +1145,9 @@ export function deserializeAuthPacket(
   fixedHeader: FixedHeader,
   reader: DataReader,
 ): AuthPacket {
-  const r = reader.getDataReader(fixedHeader.length);
-  const packet = deserializeAuthPayload(fixedHeader, r);
-  if (r.hasMoreData) {
-    throw new Error(
-      `Malformed ${fixedHeader.type} packet: ${r.remainingSize} unexpected trailing byte(s)`,
-    );
-  }
-  return packet;
+  return withFramedReader(fixedHeader, reader, deserializeAuthPayload);
 }
+
 /**
  * Deserializes any MQTT packet from binary data.
  * @param fixedHeader - The packet's fixed header
@@ -1312,67 +1161,81 @@ export function deserializePacket(
   reader: DataReader,
   options?: PublishDeserializeOptions,
 ): AllPacket {
-  const r = reader.getDataReader(fixedHeader.length);
-  let packet: AllPacket | undefined;
-  switch (fixedHeader.type) {
-    case ControlPacketType.Reserved:
-      break;
-    case ControlPacketType.Connect:
-      packet = deserializeConnectPacket(fixedHeader, r, options);
-      break;
-    case ControlPacketType.ConnAck:
-      packet = deserializeConnAckPacket(fixedHeader, r);
-      break;
-    case ControlPacketType.Publish:
-      packet = deserializePublishPacket(fixedHeader, r, options);
-      break;
-    case ControlPacketType.PubAck:
-      packet = deserializePubAckPacket(fixedHeader, r);
-      break;
-    case ControlPacketType.PubRec:
-      packet = deserializePubRecPacket(fixedHeader, r);
-      break;
-    case ControlPacketType.PubRel:
-      packet = deserializePubRelPacket(fixedHeader, r);
-      break;
-    case ControlPacketType.PubComp:
-      packet = deserializePubCompPacket(fixedHeader, r);
-      break;
-    case ControlPacketType.Subscribe:
-      packet = deserializeSubscribePacket(fixedHeader, r);
-      break;
-    case ControlPacketType.SubAck:
-      packet = deserializeSubAckPacket(fixedHeader, r);
-      break;
-    case ControlPacketType.Unsubscribe:
-      packet = deserializeUnsubscribePacket(fixedHeader, r);
-      break;
-    case ControlPacketType.UnsubAck:
-      packet = deserializeUnsubAckPacket(fixedHeader, r);
-      break;
-    case ControlPacketType.PingResp:
-    case ControlPacketType.PingReq:
-      if (fixedHeader.flags !== 0) {
-        throw new Error(
-          `Invalid flags for ${fixedHeader.type} packet: ${fixedHeader.flags}, expected 0`,
+  return withFramedReader(fixedHeader, reader, (header, r): AllPacket => {
+    switch (header.type) {
+      case ControlPacketType.Connect:
+        return deserializeConnectPacket(header, r, options);
+      case ControlPacketType.ConnAck:
+        return deserializeConnAckPacket(header, r);
+      case ControlPacketType.Publish:
+        return deserializePublishPacket(header, r, options);
+      case ControlPacketType.PubAck:
+        return deserializePubResponsePacket(
+          header,
+          r,
+          ControlPacketType.PubAck,
+          0,
+          "PubAck",
+          PubAckReasonCode,
         );
-      }
-      packet = { type: fixedHeader.type };
-      break;
-    case ControlPacketType.Disconnect:
-      packet = deserializeDisconnectPayload(fixedHeader, r);
-      break;
-    case ControlPacketType.Auth:
-      packet = deserializeAuthPayload(fixedHeader, r);
-      break;
-  }
-  if (packet === undefined) {
-    throw new Error(`not implemented yet ${fixedHeader.type}`);
-  }
-  if (r.hasMoreData) {
-    throw new Error(
-      `Malformed ${fixedHeader.type} packet: ${r.remainingSize} unexpected trailing byte(s)`,
-    );
-  }
-  return packet;
+      case ControlPacketType.PubRec:
+        return deserializePubResponsePacket(
+          header,
+          r,
+          ControlPacketType.PubRec,
+          0,
+          "PubRec",
+          PubRecReasonCode,
+        );
+      case ControlPacketType.PubRel:
+        return deserializePubResponsePacket(
+          header,
+          r,
+          ControlPacketType.PubRel,
+          0b0010,
+          "PubRel",
+          PubRelReasonCode,
+        );
+      case ControlPacketType.PubComp:
+        return deserializePubResponsePacket(
+          header,
+          r,
+          ControlPacketType.PubComp,
+          0,
+          "PubComp",
+          PubCompReasonCode,
+        );
+      case ControlPacketType.Subscribe:
+        return deserializeSubscribePacket(header, r);
+      case ControlPacketType.SubAck:
+        return deserializeAckListPacket(
+          header,
+          r,
+          ControlPacketType.SubAck,
+          "SubAck",
+          SubAckReasonCode,
+        );
+      case ControlPacketType.Unsubscribe:
+        return deserializeUnsubscribePacket(header, r);
+      case ControlPacketType.UnsubAck:
+        return deserializeAckListPacket(
+          header,
+          r,
+          ControlPacketType.UnsubAck,
+          "UnsubAck",
+          UnsubAckReasonCode,
+        );
+      case ControlPacketType.PingResp:
+      case ControlPacketType.PingReq:
+        assertFlags(header, 0, String(header.type));
+        return { type: header.type };
+      case ControlPacketType.Disconnect:
+        return deserializeDisconnectPayload(header, r);
+      case ControlPacketType.Auth:
+        return deserializeAuthPayload(header, r);
+      case ControlPacketType.Reserved:
+      default:
+        throw new Error(`not implemented yet ${header.type}`);
+    }
+  });
 }

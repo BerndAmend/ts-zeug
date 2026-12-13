@@ -7,6 +7,7 @@ import {
   type AllPacket,
   DisconnectReasonCode,
   type FixedHeader,
+  maxFixedHeaderSize,
   MqttProtocolError,
 } from "./packets.ts";
 import {
@@ -14,9 +15,6 @@ import {
   type PublishDeserializeOptions,
   readFixedHeader,
 } from "./deserialize.ts";
-
-/** Maximum fixed header size: one type byte plus a four byte varint. */
-const MAX_FIXED_HEADER_SIZE = 5;
 
 /**
  * Upper bound for the buffer allocated as soon as the packet size is known.
@@ -62,14 +60,13 @@ export class DeserializeStream implements Transformer<Uint8Array, AllPacket> {
     error: unknown,
     reason:
       | DisconnectReasonCode.Malformed_Packet
-      | DisconnectReasonCode.Packet_too_large =
-        DisconnectReasonCode.Malformed_Packet,
+      | DisconnectReasonCode.Packet_too_large = DisconnectReasonCode.Malformed_Packet,
   ): void {
     const cause = Error.isError(error)
       ? error
       : new Error(`Error while deserializing: ${String(error)}`, {
-        cause: error,
-      });
+          cause: error,
+        });
     controller.error(
       cause instanceof MqttProtocolError
         ? cause
@@ -203,7 +200,7 @@ export class DeserializeStream implements Transformer<Uint8Array, AllPacket> {
       }
       if (fixedHeader === undefined) {
         const length = view.length - pos;
-        this.#pending = new Uint8Array(Math.max(MAX_FIXED_HEADER_SIZE, length));
+        this.#pending = new Uint8Array(maxFixedHeaderSize);
         this.#pending.set(view.subarray(pos));
         this.#filled = length;
         this.#expected = 0;
@@ -242,7 +239,7 @@ export class DeserializeStream implements Transformer<Uint8Array, AllPacket> {
     const need = Math.min(limit - this.#filled, chunk.length - offset);
     if (need <= 0) return offset;
     if (this.#filled + need > pending.length) {
-      let capacity = pending.length === 0 ? 256 : pending.length * 2;
+      let capacity = pending.length * 2;
       while (capacity < this.#filled + need) capacity *= 2;
       capacity = Math.min(capacity, limit);
       const grown = new Uint8Array(capacity);
