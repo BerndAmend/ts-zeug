@@ -1,7 +1,7 @@
 /**
  * Copyright 2023-2026 Bernd Amend. MIT license.
  */
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { assert, assertEquals, assertThrows } from "../test_util.ts";
 import { deserialize, serialize, Serializer } from "./mod.ts";
 import {
@@ -1056,4 +1056,45 @@ test("msgpack: Serializer snapshots self-aliased views before buffer transfer gr
   assertEquals(deserialize(typedReader), new Uint8Array([1, 0, 2, 0]));
   assertEquals(deserialize(typedReader), expectedInts);
   assertEquals(typedReader.hasMoreData, false);
+});
+
+test("msgpack: serialize() strictly drops sharedSerializer when 3x UTF-8 reserve exceeds 64 KiB", () => {
+  // Start from a clean sharedSerializer state.
+  serialize(new Uint8Array(100 * 1024));
+
+  const transferSpy = vi.spyOn(ArrayBuffer.prototype, "transfer");
+  try {
+    // 12 KiB ASCII string: 3x UTF-8 reserve grows the 2048-byte buffer to
+    // 36_867 bytes (<= 64 KiB), so sharedSerializer is retained.
+    const s12k = "a".repeat(12 * 1024);
+    assertEquals(deserialize(serialize(s12k)), s12k);
+    assertEquals(transferSpy.mock.calls, [[12 * 1024 * 3 + 3]]);
+
+    // Follow-up 4 KiB string (needs 12_291 bytes <= 36_867) reuses the
+    // retained sharedSerializer without growing.
+    transferSpy.mockClear();
+    const s4k = "x".repeat(4 * 1024);
+    assertEquals(deserialize(serialize(s4k)), s4k);
+    assertEquals(transferSpy.mock.calls, []);
+
+    // 14 KiB ASCII string: encoded output is <= 16 KiB (14_339 bytes), yet
+    // 3x UTF-8 reserve (43_011 bytes > 36_867) doubles the backing buffer to
+    // 73_734 bytes (> 64 KiB). sharedSerializer must be dropped afterward.
+    transferSpy.mockClear();
+    const s14k = "b".repeat(14 * 1024);
+    const encoded14k = serialize(s14k);
+    assert(encoded14k.byteLength <= 16 * 1024);
+    assertEquals(deserialize(encoded14k), s14k);
+    assertEquals(transferSpy.mock.calls, [[(12 * 1024 * 3 + 3) * 2]]);
+
+    // Follow-up 2 KiB string (needs 6_147 bytes > 2048) must allocate a fresh
+    // 2048-byte sharedSerializer and grow it, proving the 73_734-byte buffer
+    // was dropped rather than retained.
+    transferSpy.mockClear();
+    const s2k = "c".repeat(2 * 1024);
+    assertEquals(deserialize(serialize(s2k)), s2k);
+    assertEquals(transferSpy.mock.calls, [[2 * 1024 * 3 + 3]]);
+  } finally {
+    transferSpy.mockRestore();
+  }
 });

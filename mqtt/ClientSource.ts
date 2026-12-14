@@ -31,27 +31,26 @@ export enum CustomPacketType {
  */
 export type CustomPackets =
   | {
-    type:
-      | CustomPacketType.Error
-      | CustomPacketType.FailedConnectionAttempt
-      | CustomPacketType.ConnectionRefused;
-    msg?: string | Error;
-  }
+      type:
+        | CustomPacketType.Error
+        | CustomPacketType.FailedConnectionAttempt
+        | CustomPacketType.ConnectionRefused;
+      msg?: string | Error;
+    }
   | {
-    type:
-      | CustomPacketType.ConnectionClosed
-      | CustomPacketType.PingFailed
-      | CustomPacketType.CloseLocally;
-  };
+      type:
+        | CustomPacketType.ConnectionClosed
+        | CustomPacketType.PingFailed
+        | CustomPacketType.CloseLocally;
+    };
 
 /**
  * An UnderlyingSource implementation for the Client's readable stream.
  * Manages the controller and handles enqueue/close/error operations safely.
  */
-export class ClientSource implements
-  UnderlyingSource<
-    AllPacket | CustomPackets
-  > {
+export class ClientSource implements UnderlyingSource<
+  AllPacket | CustomPackets
+> {
   #controller?: ReadableStreamDefaultController<AllPacket | CustomPackets>;
   #closed = false;
 

@@ -5,6 +5,7 @@
  * @license MIT
  * @copyright 2023-2026 Bernd Amend
  */
+import { utf8ByteLength } from "../helper/internal.ts";
 import type { Branded, DataReader } from "../helper/mod.ts";
 
 /**
@@ -295,34 +296,6 @@ export type PacketIdentifier = Branded<number, "PacketIdentifier">;
 
 /** An MQTT user property key-value pair. */
 export type UserProperty = { key: string; value: string };
-
-/**
- * Computes the UTF-8 byte length of a string without allocating an encoded
- * buffer. Unpaired surrogates are counted as 3 bytes (matching TextEncoder's
- * U+FFFD replacement).
- */
-function utf8ByteLength(input: string): number {
-  let bytes = 0;
-  for (let i = 0; i < input.length; i++) {
-    const code = input.charCodeAt(i);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
-      const next = input.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4;
-        i++;
-      } else {
-        bytes += 3;
-      }
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
-}
 
 /**
  * Rejects strings whose UTF-8 encoding exceeds the MQTT limit of 65535 bytes.

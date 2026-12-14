@@ -153,6 +153,8 @@ const NumericLimits = {
   uint_32_max: 0x100000000 - 1,
 } as const;
 
+let getSerializerCapacity: (serializer: Serializer) => number = () => 0;
+
 /**
  * A MessagePack serializer for encoding JavaScript values into binary format.
  * Supports all MessagePack types including integers, floats, strings, binary data,
@@ -167,6 +169,11 @@ const NumericLimits = {
  * ```
  */
 export class Serializer {
+  static {
+    getSerializerCapacity = (serializer: Serializer) =>
+      serializer.#bytes.byteLength;
+  }
+
   /**
    * Creates a new Serializer instance.
    * @param options - Configuration options
@@ -1033,21 +1040,12 @@ export function serialize(
   }
   const s = (sharedSerializer ??= new Serializer());
   sharedSerializerInUse = true;
-  let shouldCheckShrink = true;
   try {
     s.add(arg, options);
-    const copy = s.getCopy();
-    // Power-of-2 growth from 2048 bytes cannot exceed 64 KiB for outputs <= 16 KiB
-    // (even accounting for 3x worst-case UTF-8 string reservation).
-    shouldCheckShrink =
-      copy.byteLength > MAX_REUSABLE_SERIALIZER_BUFFER_SIZE / 4;
-    return copy;
+    return s.getCopy();
   } finally {
     s.reset();
-    if (
-      shouldCheckShrink &&
-      s.getBufferView().buffer.byteLength > MAX_REUSABLE_SERIALIZER_BUFFER_SIZE
-    ) {
+    if (getSerializerCapacity(s) > MAX_REUSABLE_SERIALIZER_BUFFER_SIZE) {
       sharedSerializer = undefined;
     }
     sharedSerializerInUse = false;
