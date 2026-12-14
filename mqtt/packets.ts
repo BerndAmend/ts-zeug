@@ -401,20 +401,24 @@ export function asTopicFilter(input: string): TopicFilter {
   // `$share/{ShareName}/{filter}`. The share name must be non-empty and must
   // not contain wildcards or another slash.
   if (input.startsWith("$share/")) {
-    const rest = input.slice("$share/".length);
-    const slash = rest.indexOf("/");
-    const shareName = slash === -1 ? "" : rest.slice(0, slash);
-    const filter = slash === -1 ? "" : rest.slice(slash + 1);
+    const shareStart = 7; // "$share/".length
+    const slash = input.indexOf("/", shareStart);
     if (
-      shareName === "" ||
-      shareName.includes("+") ||
-      shareName.includes("#") ||
-      filter === "" ||
-      filter.startsWith("$share/")
+      slash <= shareStart ||
+      slash === input.length - 1 ||
+      input.startsWith("$share/", slash + 1)
     ) {
       throw new Error(
         `Invalid TopicFilter: invalid shared subscription input '${input}'`,
       );
+    }
+    for (let i = shareStart; i < slash; i++) {
+      const code = input.charCodeAt(i);
+      if (code === 0x2b /* '+' */ || code === 0x23 /* '#' */) {
+        throw new Error(
+          `Invalid TopicFilter: invalid shared subscription input '${input}'`,
+        );
+      }
     }
   }
 
@@ -422,21 +426,34 @@ export function asTopicFilter(input: string): TopicFilter {
     return input as TopicFilter;
   }
 
-  const levels = input.split("/");
-  for (let i = 0; i < levels.length; ++i) {
-    const level = levels[i];
-    if (level === undefined) continue;
-    if (level === "#") {
-      if (i !== levels.length - 1) {
+  // Scan each '/'-delimited level using indexOf("/") to avoid split("/") allocations.
+  const len = input.length;
+  let start = 0;
+  while (true) {
+    const slash = input.indexOf("/", start);
+    const end = slash === -1 ? len : slash;
+    const levelLen = end - start;
+    if (levelLen === 1) {
+      const code = input.charCodeAt(start);
+      if (code === 0x23 /* '#' */ && slash !== -1) {
         throw new Error(
           `Invalid TopicFilter: '#' must only appear at the last level. Input: '${input}'`,
         );
       }
-    } else if (level !== "+" && (level.includes("#") || level.includes("+"))) {
-      throw new Error(
-        `Invalid TopicFilter: Wildcards must occupy an entire level. Input: '${input}'`,
-      );
+    } else if (levelLen > 1) {
+      for (let i = start; i < end; i++) {
+        const code = input.charCodeAt(i);
+        if (code === 0x23 /* '#' */ || code === 0x2b /* '+' */) {
+          throw new Error(
+            `Invalid TopicFilter: Wildcards must occupy an entire level. Input: '${input}'`,
+          );
+        }
+      }
     }
+    if (slash === -1) {
+      break;
+    }
+    start = slash + 1;
   }
 
   return input as TopicFilter;

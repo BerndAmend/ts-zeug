@@ -2527,3 +2527,466 @@ test("assertValidMqttString validates UTF-8 byte length and surrogates", () => {
     "unpaired surrogate",
   );
 });
+
+test("UTF-8 codec: ASCII, boundary lengths, non-ASCII, NUL, and invalid UTF-8", () => {
+  const w = new m.Writer();
+
+  // Exercise short, medium (7, 8, 9, 16, 63, 64, 65, 128), and non-ASCII strings.
+  const topics = [
+    "a",
+    "1234567",
+    "12345678",
+    "123456789",
+    "home/kitchen/temperature",
+    "a".repeat(63),
+    "b".repeat(64),
+    "c".repeat(65),
+    "d".repeat(128),
+    "büro/küche/wärme",
+    "a".repeat(10) + "/日本語/🌡️",
+    "€".repeat(40),
+  ];
+
+  const payloads = [
+    "",
+    '{"temp":22.4}',
+    "x".repeat(64),
+    "y".repeat(2000),
+    "Messwert: 22,4 °C 🌡️",
+    "äöüß".repeat(400),
+  ];
+
+  for (const topic of topics) {
+    for (const payload of payloads) {
+      const pkt: m.PublishPacket = {
+        type: m.ControlPacketType.Publish,
+        topic: m.asTopic(topic),
+        payload,
+        properties: {
+          payload_format_indicator: m.PayloadFormatIndicator.UTF8,
+          content_type: "text/plain",
+          user_properties: [
+            { key: "k1", value: "v1" },
+            { key: "schlüssel", value: "wert-🌡️" },
+            { key: "k".repeat(64), value: "v".repeat(65) },
+          ],
+        },
+      };
+      const bytes = m.serializePublishPacket(pkt, w);
+      const r = new DataReader(bytes);
+      const h = mustReadFixedHeader(r);
+      const decoded = m.deserializePacket(h, r) as m.PublishPacket;
+      assertEquals(decoded.topic, topic);
+      assertEquals(decoded.payload ?? "", payload);
+      assertEquals(decoded.properties?.content_type, "text/plain");
+      assertEquals(
+        decoded.properties?.user_properties,
+        pkt.properties?.user_properties,
+      );
+    }
+  }
+
+  // Serialize rejects NUL bytes and unpaired surrogates in ASCII and non-ASCII strings.
+  for (const bad of [
+    "\u0000",
+    "abc\u0000def",
+    "a".repeat(7) + "\u0000",
+    "a".repeat(8) + "\u0000",
+    "a".repeat(64) + "\u0000",
+    "ä\u0000b",
+  ]) {
+    assertThrows(
+      () => {
+        w.addUTF8String(bad);
+      },
+      Error,
+      "null character",
+    );
+  }
+  assertThrows(
+    () => {
+      w.addUTF8String("a\ud800b");
+    },
+    Error,
+    "unpaired surrogate",
+  );
+  assertThrows(
+    () => {
+      w.addUTF8String("ä\udfff");
+    },
+    Error,
+    "unpaired surrogate",
+  );
+
+  // Deserialize rejects NUL bytes at various offsets (short, after non-ASCII, and > 64 bytes).
+  const nulStrings: Uint8Array[] = [
+    Uint8Array.of(0x00),
+    Uint8Array.of(0x61, 0x00, 0x62),
+    Uint8Array.of(0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x00),
+    Uint8Array.of(0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x00),
+    Uint8Array.of(0xc3, 0xa4, 0x00, 0x62), // "ä\0b"
+    Uint8Array.of(
+      0x61,
+      0x61,
+      0x61,
+      0x61,
+      0x61,
+      0x61,
+      0x61,
+      0x61,
+      0xc3,
+      0xa4,
+      0x00,
+    ),
+    (() => {
+      const long = new Uint8Array(70).fill(0x61);
+      long[68] = 0x00;
+      return long;
+    })(),
+  ];
+  for (const rawTopic of nulStrings) {
+    // PUBLISH QoS 0: [0x30, remainingLen, topicLenHi, topicLenLo, ...rawTopic, 0x00 (propsLen)]
+    const remaining = 2 + rawTopic.length + 1;
+    const buf = new Uint8Array(2 + remaining);
+    buf[0] = 0x30;
+    buf[1] = remaining;
+    buf[2] = rawTopic.length >> 8;
+    buf[3] = rawTopic.length & 0xff;
+    buf.set(rawTopic, 4);
+    buf[4 + rawTopic.length] = 0x00;
+    const r = new DataReader(buf);
+    const h = mustReadFixedHeader(r);
+    assertThrows(() => m.deserializePacket(h, r), Error, "U+0000");
+  }
+
+  // Deserialize rejects invalid UTF-8 byte sequences (fatal TextDecoder).
+  const badUtf8Strings: Uint8Array[] = [
+    Uint8Array.of(0xff, 0xfe),
+    Uint8Array.of(0x61, 0x62, 0x63, 0x80),
+    Uint8Array.of(0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0x61, 0xc3, 0x28),
+    (() => {
+      const long = new Uint8Array(70).fill(0x61);
+      long[69] = 0xff;
+      return long;
+    })(),
+  ];
+  for (const rawTopic of badUtf8Strings) {
+    const remaining = 2 + rawTopic.length + 1;
+    const buf = new Uint8Array(2 + remaining);
+    buf[0] = 0x30;
+    buf[1] = remaining;
+    buf[2] = rawTopic.length >> 8;
+    buf[3] = rawTopic.length & 0xff;
+    buf.set(rawTopic, 4);
+    buf[4 + rawTopic.length] = 0x00;
+    const r = new DataReader(buf);
+    const h = mustReadFixedHeader(r);
+    assertThrows(() => m.deserializePacket(h, r), TypeError);
+  }
+
+  // Fixed-size buffer (automaticallyExtendBuffer: false) fits exact UTF-8 byte lengths and throws RangeError on overflow.
+  const exactUtf8 = new m.Writer({
+    bufferSize: m.maxFixedHeaderSize + 2 + 5,
+    automaticallyExtendBuffer: false,
+  });
+  exactUtf8.addUTF8String("hello");
+  assertEquals(exactUtf8.pos, m.maxFixedHeaderSize + 7);
+  assertThrows(() => {
+    const tight = new m.Writer({
+      bufferSize: m.maxFixedHeaderSize + 2 + 4,
+      automaticallyExtendBuffer: false,
+    });
+    tight.addUTF8String("hello");
+  }, RangeError);
+  const exactRaw = new m.Writer({
+    bufferSize: m.maxFixedHeaderSize + 5,
+    automaticallyExtendBuffer: false,
+  });
+  assertEquals(exactRaw.addString("hello"), 5);
+  assertThrows(() => {
+    const tight = new m.Writer({
+      bufferSize: m.maxFixedHeaderSize + 4,
+      automaticallyExtendBuffer: false,
+    });
+    tight.addString("hello");
+  }, RangeError);
+
+  // SharedArrayBuffer-backed DataReader decodes UTF-8 strings safely.
+  const sabPkt = m.serializePublishPacket(
+    { topic: m.asTopic("sab/topic/ä"), payload: "hello-sab" },
+    w,
+  );
+  const sab = new SharedArrayBuffer(sabPkt.byteLength);
+  new Uint8Array(sab).set(sabPkt);
+  const sabReader = new DataReader(sab);
+  const sabHeader = mustReadFixedHeader(sabReader);
+  const sabDecoded = m.deserializePacket(
+    sabHeader,
+    sabReader,
+  ) as m.PublishPacket;
+  assertEquals(sabDecoded.topic, "sab/topic/ä");
+  assertEquals(sabDecoded.payload, "hello-sab");
+});
+
+test("serializePublishPacketView matches serializePublishPacket and returns a view for small packets", () => {
+  const w = new m.Writer();
+  const smallPacket: m.PublishPacket = {
+    type: m.ControlPacketType.Publish,
+    topic: m.asTopic("sensors/room1/temp"),
+    payload: '{"temp":21.5}',
+    properties: {
+      user_properties: [{ key: "unit", value: "C" }],
+    },
+  };
+
+  const owned = m.serializePublishPacket(smallPacket, w);
+  const view = m.serializePublishPacketView(smallPacket, w);
+  assertEquals(view, owned);
+
+  // Overwriting the writer mutates `view` (it aliases the writer's buffer)
+  // while leaving `owned` untouched.
+  const viewSnapshot = view.slice();
+  const second = m.serializePublishPacketView(
+    {
+      topic: m.asTopic("other/topic/name/here"),
+      payload: "zzzzzzzzzzzzzzzzzzzz",
+    },
+    w,
+  );
+  assert(second.byteLength > 0);
+  assertEquals(owned, viewSnapshot);
+  assert(
+    view.some((byte, idx) => byte !== viewSnapshot[idx]),
+    "expected view to share the writer buffer",
+  );
+
+  // Also test topic/alias overrides and large payload (> 1024 chars / > 256 bytes).
+  const aliasedOwned = m.serializePublishPacket(
+    { topic: m.asTopic("sensors/room1/temp"), payload: new Uint8Array([1, 2]) },
+    w,
+    { topic: "", topic_alias: 3 },
+  );
+  const aliasedView = m.serializePublishPacketView(
+    { topic: m.asTopic("sensors/room1/temp"), payload: new Uint8Array([1, 2]) },
+    w,
+    { topic: "", topic_alias: 3 },
+  );
+  assertEquals(aliasedView, aliasedOwned);
+
+  const largeBinary = new Uint8Array(512).fill(0x5a);
+  const largeOwned = m.serializePublishPacket(
+    { topic: m.asTopic("sensors/big"), payload: largeBinary },
+    w,
+  );
+  const largeView = m.serializePublishPacketView(
+    { topic: m.asTopic("sensors/big"), payload: largeBinary },
+    w,
+  );
+  assertEquals(largeView, largeOwned);
+
+  const largeString = "hello-world-".repeat(200);
+  const largeStrOwned = m.serializePublishPacket(
+    { topic: m.asTopic("sensors/big-str"), payload: largeString },
+    w,
+  );
+  const largeStrView = m.serializePublishPacketView(
+    { topic: m.asTopic("sensors/big-str"), payload: largeString },
+    w,
+  );
+  assertEquals(largeStrView, largeStrOwned);
+});
+
+test("DeserializeStream: split fixed headers and large (> 256 KiB) multi-chunk reassembly", async () => {
+  const w = new m.Writer();
+
+  // 1. Medium packet (10 KiB) with fixed header split across chunks (1 + 1 + 1 + body chunks).
+  const medPayload = new Uint8Array(10 * 1024);
+  for (let i = 0; i < medPayload.length; i++) medPayload[i] = i & 0xff;
+  const medPacket = m.serializePublishPacket(
+    { topic: m.asTopic("stream/medium"), payload: medPayload },
+    w,
+  );
+  const medResult = await deserializeChunks(
+    medPacket.subarray(0, 1),
+    new Uint8Array(0),
+    medPacket.subarray(1, 2),
+    medPacket.subarray(2, 500),
+    medPacket.subarray(500, 5000),
+    medPacket.subarray(5000),
+  );
+  assertEquals(medResult.length, 1);
+  const medDecoded = medResult[0] as m.PublishPacket;
+  assertEquals(medDecoded.topic, "stream/medium");
+  assert(medDecoded.payload instanceof DataReader);
+  assertEquals(medDecoded.payload.asUint8Array(), medPayload);
+
+  // 2. Large packet (> 256 KiB) split across many chunks with a trailing PINGREQ in the last chunk.
+  const largeSize = 300 * 1024;
+  const largePayload = new Uint8Array(largeSize);
+  for (let i = 0; i < largeSize; i++) largePayload[i] = (i * 31) & 0xff;
+  const largePacket = m.serializePublishPacket(
+    { topic: m.asTopic("stream/large"), payload: largePayload },
+    w,
+  );
+  assert(largePacket.byteLength > 256 * 1024);
+
+  // Case 2a: intact fixed header in first chunk, followed by 64 KiB chunks + trailing PINGREQ.
+  const chunks2a: Uint8Array[] = [];
+  for (let offset = 0; offset < largePacket.length; offset += 64 * 1024) {
+    const end = Math.min(offset + 64 * 1024, largePacket.length);
+    if (end === largePacket.length) {
+      const tail = new Uint8Array(end - offset + m.PingReqMessage.length);
+      tail.set(largePacket.subarray(offset, end), 0);
+      tail.set(m.PingReqMessage, end - offset);
+      chunks2a.push(tail);
+    } else {
+      chunks2a.push(largePacket.subarray(offset, end));
+      if (offset === 0) chunks2a.push(new Uint8Array(0));
+    }
+  }
+  const res2a = await deserializeChunks(...chunks2a);
+  assertEquals(res2a.length, 2);
+  const decoded2a = res2a[0] as m.PublishPacket;
+  assertEquals(decoded2a.topic, "stream/large");
+  assert(decoded2a.payload instanceof DataReader);
+  assertEquals(decoded2a.payload.asUint8Array(), largePayload);
+  assertEquals(res2a[1], { type: m.ControlPacketType.PingReq });
+
+  // Case 2b: split 4-byte fixed header (2 bytes + rest of header & body chunks) for > 256 KiB packet.
+  const res2b = await deserializeChunks(
+    largePacket.subarray(0, 2),
+    largePacket.subarray(2, 100_000),
+    largePacket.subarray(100_000, 220_000),
+    largePacket.subarray(220_000),
+  );
+  assertEquals(res2b.length, 1);
+  const decoded2b = res2b[0] as m.PublishPacket;
+  assertEquals(decoded2b.topic, "stream/large");
+  assert(decoded2b.payload instanceof DataReader);
+  assertEquals(decoded2b.payload.asUint8Array(), largePayload);
+
+  // Case 2c: large packet exceeding maximumPacketSize is rejected with Packet_too_large.
+  const tooLargeSource = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(largePacket.subarray(0, 16));
+      controller.close();
+    },
+  });
+  await assertRejects(
+    () =>
+      Array.fromAsync(
+        tooLargeSource.pipeThrough(
+          new TransformStream(
+            new m.DeserializeStream({ maximumPacketSize: 280 * 1024 }),
+          ),
+        ),
+      ),
+    m.MqttProtocolError,
+    "too large",
+  );
+
+  // Case 2d: truncated large (> 256 KiB) packet errors on flush.
+  const truncatedLargeSource = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(largePacket.subarray(0, 1000));
+      controller.enqueue(largePacket.subarray(1000, 2000));
+      controller.close();
+    },
+  });
+  await assertRejects(
+    () =>
+      Array.fromAsync(
+        truncatedLargeSource.pipeThrough(
+          new TransformStream(new m.DeserializeStream()),
+        ),
+      ),
+    m.MqttProtocolError,
+    "Incomplete MQTT packet",
+  );
+});
+
+test("asTopicFilter: wildcard and shared subscription edge cases", () => {
+  // Valid edge cases
+  for (const valid of [
+    "#",
+    "+",
+    "/#",
+    "/+",
+    "+/",
+    "+/+",
+    "+/#",
+    "//+/#",
+    "$share/g/#",
+    "$share/g/+",
+    "$share/g/a/+/b/#",
+    "$share/group-1/+/+",
+  ]) {
+    assertEquals(m.asTopicFilter(valid), valid);
+  }
+
+  // Invalid edge cases
+  for (const invalid of [
+    "#/",
+    "#/+",
+    "##",
+    "++",
+    "+#",
+    "#+",
+    "a/#/",
+    "a/+/b#/",
+    "a/b+/c",
+    "$share/",
+    "$share/g",
+    "$share//a",
+    "$share/g/",
+    "$share/g+/a",
+    "$share/g#/a",
+    "$share/g/$share/h/a",
+    "$share/g/a/#/b",
+    "$share/g/a/b+",
+  ]) {
+    assertThrows(() => m.asTopicFilter(invalid));
+  }
+});
+
+test("deserializePacket: enforces packet and property bounds without sub-DataReader overrun", () => {
+  const w = new m.Writer();
+  const validPub = m.serializePublishPacket(
+    {
+      topic: m.asTopic("sensors/offset-test"),
+      payload: "ok",
+      properties: { content_type: "text/plain" },
+    },
+    w,
+  );
+
+  // Verify decoding from a DataReader with a non-zero byteOffset.
+  const padded = new Uint8Array(10 + validPub.length + 5);
+  padded.set(validPub, 10);
+  const offsetReader = new DataReader(padded, 10, validPub.length);
+  const h = mustReadFixedHeader(offsetReader);
+  const decoded = m.deserializePacket(h, offsetReader) as m.PublishPacket;
+  assertEquals(decoded.topic, "sensors/offset-test");
+  assertEquals(decoded.payload, "ok");
+  assertEquals(decoded.properties?.content_type, "text/plain");
+  assert(!offsetReader.hasMoreData);
+
+  // Truncated topic length inside a multi-packet buffer must throw instead of reading packet 2.
+  // Packet 1: PUBLISH remaining=4, topic length=10, only 2 bytes inside frame; followed by PINGREQ.
+  const truncatedTopic = new Uint8Array([
+    0x30, 0x04, 0x00, 0x0a, 0x61, 0x62, 0xc0, 0x00, 0xc0, 0x00, 0xc0, 0x00,
+    0xc0, 0x00,
+  ]);
+  const r1 = new DataReader(truncatedTopic);
+  const h1 = mustReadFixedHeader(r1);
+  assertThrows(() => m.deserializePacket(h1, r1));
+
+  // Truncated property string inside a packet with payload must throw instead of reading payload.
+  // PUBLISH remaining=9: topic "a" (3B), propsLen=2, prop Content_Type (0x03) + 1 byte only, then 3B payload.
+  const truncatedProp = new Uint8Array([
+    0x30, 0x09, 0x00, 0x01, 0x61, 0x02, 0x03, 0x00, 0x01, 0x62, 0x63,
+  ]);
+  const r2 = new DataReader(truncatedProp);
+  const h2 = mustReadFixedHeader(r2);
+  assertThrows(() => m.deserializePacket(h2, r2));
+});

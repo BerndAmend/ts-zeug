@@ -17,9 +17,10 @@ import {
 } from "./deserialize.ts";
 
 /**
- * Upper bound for the buffer allocated as soon as the packet size is known.
- * Larger packets grow on demand so a bogus remaining length cannot force a
- * huge allocation.
+ * Upper bound for the contiguous staging buffer allocated as soon as the
+ * packet size is known. Larger fragmented packets stage incoming chunks in a
+ * list and coalesce once when all bytes have arrived, so a bogus remaining
+ * length cannot force a huge allocation.
  */
 const INITIAL_PACKET_CAPACITY = 256 * 1024;
 
@@ -147,9 +148,9 @@ export class DeserializeStream implements Transformer<Uint8Array, AllPacket> {
 
     // Finish the packet that started in an earlier chunk. Only the bytes of
     // this packet are staged; everything after it is parsed in place below.
-    if (this.#pending !== undefined) {
-      if (this.#expected === 0) {
-        offset = this.#fill(chunk, offset, this.#pending.length);
+    if (this.#pending !== undefined || this.#pendingChunks !== undefined) {
+      if (this.#pending !== undefined && this.#expected === 0) {
+        offset = this.#fillPending(chunk, offset, this.#pending.length);
         const reader = new DataReader(this.#pending.subarray(0, this.#filled));
         let fixedHeader: FixedHeader | undefined;
         try {
@@ -159,29 +160,79 @@ export class DeserializeStream implements Transformer<Uint8Array, AllPacket> {
           return;
         }
         if (fixedHeader === undefined) return; // fixed header is still incomplete
-        if (!this.#checkLength(controller, reader.pos + fixedHeader.length)) {
+        const total = reader.pos + fixedHeader.length;
+        if (!this.#checkLength(controller, total)) {
           return;
         }
         this.#header = fixedHeader;
         this.#headerSize = reader.pos;
-        this.#expected = reader.pos + fixedHeader.length;
-        if (this.#filled > this.#expected) {
-          offset -= this.#filled - this.#expected;
-          this.#filled = this.#expected;
+        this.#expected = total;
+        if (this.#filled > total) {
+          offset -= this.#filled - total;
+          this.#filled = total;
+        }
+        if (this.#filled < total) {
+          if (total <= INITIAL_PACKET_CAPACITY) {
+            if (this.#pending.length < total) {
+              const sized = new Uint8Array(total);
+              sized.set(this.#pending.subarray(0, this.#filled));
+              this.#pending = sized;
+            }
+          } else {
+            // Large packet: stage chunks and coalesce once when complete.
+            this.#pendingChunks = [this.#pending.subarray(0, this.#filled)];
+            this.#pending = undefined;
+          }
         }
       }
-      if (this.#filled < this.#expected) {
-        offset = this.#fill(chunk, offset, this.#expected);
-      }
-      if (this.#filled < this.#expected || this.#header === undefined) {
-        return; // packet is still incomplete
-      }
 
-      const reader = new DataReader(this.#pending);
-      reader.pos = this.#headerSize;
-      if (!this.#enqueuePacket(controller, this.#header, reader)) return;
-      // The staging buffer now belongs to the enqueued packet and is not reused.
-      this.#clearPending();
+      if (this.#pendingChunks !== undefined) {
+        if (this.#filled < this.#expected) {
+          const need = Math.min(
+            this.#expected - this.#filled,
+            chunk.length - offset,
+          );
+          if (need > 0) {
+            this.#pendingChunks.push(
+              offset === 0 && need === chunk.length
+                ? chunk
+                : chunk.subarray(offset, offset + need),
+            );
+            this.#filled += need;
+            offset += need;
+          }
+        }
+        if (this.#filled < this.#expected || this.#header === undefined) {
+          return; // packet is still incomplete
+        }
+        const assembled = new Uint8Array(this.#expected);
+        let writeOffset = 0;
+        for (const part of this.#pendingChunks) {
+          assembled.set(part, writeOffset);
+          writeOffset += part.byteLength;
+        }
+        const reader = new DataReader(assembled);
+        reader.pos = this.#headerSize;
+        if (!this.#enqueuePacket(controller, this.#header, reader)) return;
+        this.#clearPending();
+      } else if (this.#pending !== undefined) {
+        if (this.#filled < this.#expected) {
+          offset = this.#fillPending(chunk, offset, this.#expected);
+        }
+        if (this.#filled < this.#expected || this.#header === undefined) {
+          return; // packet is still incomplete
+        }
+
+        const buffer =
+          this.#pending.length === this.#expected
+            ? this.#pending
+            : this.#pending.subarray(0, this.#expected);
+        const reader = new DataReader(buffer);
+        reader.pos = this.#headerSize;
+        if (!this.#enqueuePacket(controller, this.#header, reader)) return;
+        // The staging buffer now belongs to the enqueued packet and is not reused.
+        this.#clearPending();
+      }
     }
 
     if (offset >= chunk.length) return;
@@ -202,6 +253,7 @@ export class DeserializeStream implements Transformer<Uint8Array, AllPacket> {
         const length = view.length - pos;
         this.#pending = new Uint8Array(maxFixedHeaderSize);
         this.#pending.set(view.subarray(pos));
+        this.#pendingChunks = undefined;
         this.#filled = length;
         this.#expected = 0;
         this.#header = undefined;
@@ -209,16 +261,21 @@ export class DeserializeStream implements Transformer<Uint8Array, AllPacket> {
         return;
       }
       const headerSize = reader.pos - pos;
-      if (!this.#checkLength(controller, headerSize + fixedHeader.length)) {
+      const total = headerSize + fixedHeader.length;
+      if (!this.#checkLength(controller, total)) {
         return;
       }
       if (reader.remainingSize < fixedHeader.length) {
-        const total = headerSize + fixedHeader.length;
-        const received = view.length - pos;
-        this.#pending = new Uint8Array(
-          Math.min(total, Math.max(received, INITIAL_PACKET_CAPACITY)),
-        );
-        this.#pending.set(view.subarray(pos));
+        const firstPart = pos === 0 ? view : view.subarray(pos);
+        const received = firstPart.byteLength;
+        if (total > INITIAL_PACKET_CAPACITY) {
+          this.#pendingChunks = [firstPart];
+          this.#pending = undefined;
+        } else {
+          this.#pending = new Uint8Array(total);
+          this.#pending.set(firstPart);
+          this.#pendingChunks = undefined;
+        }
         this.#filled = received;
         this.#expected = total;
         this.#header = fixedHeader;
@@ -230,23 +287,14 @@ export class DeserializeStream implements Transformer<Uint8Array, AllPacket> {
   }
 
   /**
-   * Copies as many bytes as possible from the chunk into the staging buffer,
-   * up to `limit`. Returns the new offset into the chunk.
+   * Copies as many bytes as possible from the chunk into `#pending`, up to
+   * `limit`. Returns the new offset into the chunk.
    */
-  #fill(chunk: Uint8Array, offset: number, limit: number): number {
-    let pending = this.#pending;
+  #fillPending(chunk: Uint8Array, offset: number, limit: number): number {
+    const pending = this.#pending;
     if (pending === undefined) return offset;
     const need = Math.min(limit - this.#filled, chunk.length - offset);
     if (need <= 0) return offset;
-    if (this.#filled + need > pending.length) {
-      let capacity = pending.length * 2;
-      while (capacity < this.#filled + need) capacity *= 2;
-      capacity = Math.min(capacity, limit);
-      const grown = new Uint8Array(capacity);
-      grown.set(pending.subarray(0, this.#filled));
-      this.#pending = grown;
-      pending = grown;
-    }
     pending.set(chunk.subarray(offset, offset + need), this.#filled);
     this.#filled += need;
     return offset + need;
@@ -254,7 +302,7 @@ export class DeserializeStream implements Transformer<Uint8Array, AllPacket> {
 
   /** Fails the stream if the underlying transport closed mid-packet. */
   flush(controller: TransformStreamDefaultController<AllPacket>): void {
-    if (this.#pending !== undefined) {
+    if (this.#pending !== undefined || this.#pendingChunks !== undefined) {
       this.#fail(
         controller,
         new Error("Incomplete MQTT packet at the end of the stream"),
@@ -265,15 +313,18 @@ export class DeserializeStream implements Transformer<Uint8Array, AllPacket> {
 
   #clearPending(): void {
     this.#pending = undefined;
+    this.#pendingChunks = undefined;
     this.#expected = 0;
     this.#filled = 0;
     this.#header = undefined;
     this.#headerSize = 0;
   }
 
-  /** Staged bytes of an incomplete packet, including its fixed header. */
+  /** Staged bytes of an incomplete small/medium packet, including its fixed header. */
   #pending: Uint8Array | undefined;
-  /** Bytes written into {@link #pending}. */
+  /** Staged chunks of an incomplete large (> INITIAL_PACKET_CAPACITY) packet. */
+  #pendingChunks: Uint8Array[] | undefined;
+  /** Bytes staged across {@link #pending} or {@link #pendingChunks}. */
   #filled = 0;
   /** Total packet size, or 0 while the fixed header is incomplete. */
   #expected = 0;

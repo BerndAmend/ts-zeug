@@ -82,20 +82,77 @@ function checkInteger(
   }
 }
 
-function checkReasonCode<T extends number>(
+declare const __reasonEnum: unique symbol;
+type ReasonCodeTable<T extends number> = Uint8Array & {
+  readonly [__reasonEnum]?: T;
+};
+
+function buildReasonCodeTable<T extends number>(
+  values: Record<string, T | string>,
+): ReasonCodeTable<T> {
+  const table = new Uint8Array(256);
+  for (const v of Object.values(values)) {
+    if (typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0xff) {
+      table[v] = 1;
+    }
+  }
+  return table;
+}
+
+const CONNECT_REASON_CODES =
+  /* @__PURE__ */ buildReasonCodeTable(ConnectReasonCode);
+const PUBACK_REASON_CODES =
+  /* @__PURE__ */ buildReasonCodeTable(PubAckReasonCode);
+const PUBREC_REASON_CODES =
+  /* @__PURE__ */ buildReasonCodeTable(PubRecReasonCode);
+const PUBREL_REASON_CODES =
+  /* @__PURE__ */ buildReasonCodeTable(PubRelReasonCode);
+const PUBCOMP_REASON_CODES =
+  /* @__PURE__ */ buildReasonCodeTable(PubCompReasonCode);
+const SUBACK_REASON_CODES =
+  /* @__PURE__ */ buildReasonCodeTable(SubAckReasonCode);
+const UNSUBACK_REASON_CODES =
+  /* @__PURE__ */ buildReasonCodeTable(UnsubAckReasonCode);
+const DISCONNECT_REASON_CODES =
+  /* @__PURE__ */ buildReasonCodeTable(DisconnectReasonCode);
+const AUTH_REASON_CODES = /* @__PURE__ */ buildReasonCodeTable(AuthReasonCode);
+
+function checkReasonCode(
   packet: string,
   value: number,
-  values: Record<string, T | string>,
+  table: Uint8Array,
 ): void {
   if (
     !Number.isInteger(value) ||
     value < 0 ||
     value > 0xff ||
-    !Object.hasOwn(values, value) ||
-    typeof values[value] !== "string"
+    table[value] !== 1
   ) {
     throw new Error(`Invalid ${packet} reason code: ${value}`);
   }
+}
+
+function utf8ByteLength(input: string): number {
+  let bytes = 0;
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 /**
@@ -169,16 +226,54 @@ export class Writer extends DataWriter {
    * @param str - String to write
    */
   addUTF8String(str: string) {
-    if (str.length === 0) {
+    this.#writeUTF8String(str, true);
+  }
+
+  /**
+   * Writes an already-validated MQTT UTF-8 string (e.g. from {@link asTopic} or
+   * {@link asTopicFilter}) with a 16-bit length prefix, skipping redundant
+   * MQTT string validation.
+   * @internal
+   */
+  addValidatedUTF8String(str: string) {
+    this.#writeUTF8String(str, false);
+  }
+
+  #writeUTF8String(str: string, validate: boolean): void {
+    const len = str.length;
+    if (len === 0) {
       // Common case for alias-only PUBLISH packets.
       this.addUint16(0);
       return;
     }
-    assertValidMqttString("string", str);
-    const bytes = this.#encodeToScratch(str);
-    this.ensureBufferSize(2 + bytes.byteLength);
-    this.addUint16(bytes.byteLength);
-    this.addArray(bytes);
+    if (validate) {
+      assertValidMqttString("string", str);
+    }
+    const maxBytes = Math.min(len * 3, 65535);
+    this.ensureBufferSize(2 + maxBytes);
+    const pos = this.pos;
+    const bytes = this.bytes;
+    if (pos + 2 > bytes.length) {
+      throw new RangeError("Not enough space in buffer for UTF-8 string");
+    }
+    const { read, written } = this.#textEncoder.encodeInto(
+      str,
+      bytes.subarray(pos + 2),
+    );
+    if (read !== len) {
+      throw new RangeError("Not enough space in buffer for UTF-8 string");
+    }
+    if (written > 65535) {
+      throw new Error(
+        `Invalid string: UTF-8 encoded length exceeds 65535 bytes input '${str.slice(
+          0,
+          64,
+        )}…'`,
+      );
+    }
+    bytes[pos] = written >>> 8;
+    bytes[pos + 1] = written & 0xff;
+    this.pos = pos + 2 + written;
   }
 
   /**
@@ -195,25 +290,22 @@ export class Writer extends DataWriter {
    * @returns Number of bytes written
    */
   addString(str: string): number {
-    const bytes =
-      str.length <= 65_536
-        ? this.#encodeToScratch(str)
-        : this.#textEncoder.encode(str);
-    this.addArray(bytes);
-    return bytes.byteLength;
-  }
-
-  /** Encodes a string into the reusable scratch buffer. */
-  #encodeToScratch(str: string): Uint8Array {
-    const maxLength = str.length * 3;
-    if (this.#scratch.length < maxLength) {
-      this.#scratch = new Uint8Array(maxLength);
+    const len = str.length;
+    if (len === 0) {
+      return 0;
     }
-    const { read, written } = this.#textEncoder.encodeInto(str, this.#scratch);
-    if (read !== str.length) {
-      throw new Error("Couldn't write the entire string");
+    const maxBytes = len > 4096 ? utf8ByteLength(str) : len * 3;
+    this.ensureBufferSize(maxBytes);
+    const pos = this.pos;
+    const { read, written } = this.#textEncoder.encodeInto(
+      str,
+      this.bytes.subarray(pos),
+    );
+    if (read !== len) {
+      throw new RangeError("Not enough space in buffer for string");
     }
-    return this.#scratch.subarray(0, written);
+    this.pos = pos + written;
+    return written;
   }
 
   /**
@@ -288,13 +380,15 @@ export class Writer extends DataWriter {
   }
 
   /**
-   * Finalizes the message by writing the fixed header and returning the complete packet.
+   * Finalizes the message by writing the fixed header and returning a view into
+   * the writer's internal buffer. The returned view is only valid until this
+   * {@link Writer} is reused.
    * @param type - Control packet type
    * @param flags - Packet flags (4 bits max)
-   * @returns Complete MQTT packet as Uint8Array
+   * @returns View of the complete MQTT packet backed by the writer's buffer
    * @throws If flags exceed 4 bits or message exceeds maximum packet size
    */
-  finalizeMessage(type: ControlPacketType, flags: number): Uint8Array {
+  finalizeMessageView(type: ControlPacketType, flags: number): Uint8Array {
     checkInteger("flags", flags, 0, 0xf);
     const endPos = this.pos;
     const size = endPos - maxFixedHeaderSize;
@@ -315,11 +409,31 @@ export class Writer extends DataWriter {
     }
 
     const start = maxFixedHeaderSize - 1 - lengthSize;
-    this.pos = start;
-    this.addUint8((type << 4) | flags);
-    this.addVariableByteInteger(size);
+    const bytes = this.bytes;
+    if (endPos > bytes.length) {
+      throw new RangeError("Offset is outside the bounds of the buffer");
+    }
+    let offset = start;
+    bytes[offset++] = (type << 4) | flags;
+    let remaining = size;
+    while (remaining >= 128) {
+      bytes[offset++] = (remaining & 0x7f) | 0x80;
+      remaining >>>= 7;
+    }
+    bytes[offset] = remaining;
     this.pos = maxFixedHeaderSize;
-    return this.bytes.slice(start, endPos);
+    return bytes.subarray(start, endPos);
+  }
+
+  /**
+   * Finalizes the message by writing the fixed header and returning the complete packet.
+   * @param type - Control packet type
+   * @param flags - Packet flags (4 bits max)
+   * @returns Complete MQTT packet as Uint8Array
+   * @throws If flags exceed 4 bits or message exceeds maximum packet size
+   */
+  finalizeMessage(type: ControlPacketType, flags: number): Uint8Array {
+    return this.finalizeMessageView(type, flags).slice();
   }
 
   /**
@@ -389,8 +503,6 @@ export class Writer extends DataWriter {
   }
 
   #textEncoder = new TextEncoder();
-  /** Reusable buffer for short strings (topics, property values, …). */
-  #scratch = new Uint8Array(0);
   #maximumPacketSize = MAX_MQTT_PACKET_SIZE;
 }
 
@@ -503,7 +615,7 @@ function writeMessageProperties(
   writeStringProperty(tw, Property.Content_Type, p?.content_type);
   if (p?.response_topic !== undefined) {
     tw.addUint8(Property.Response_Topic);
-    tw.addUTF8String(asTopic(p.response_topic));
+    tw.addValidatedUTF8String(asTopic(p.response_topic));
   }
   if (p?.correlation_data !== undefined) {
     tw.addUint8(Property.Correlation_Data);
@@ -515,7 +627,28 @@ function writeBinaryOrString(
   w: Writer,
   value: DataReader | Uint8Array | string,
 ): void {
-  w.addBinaryData(typeof value === "string" ? w.encodeString(value) : value);
+  if (typeof value !== "string") {
+    w.addBinaryData(value);
+    return;
+  }
+  const len = value.length;
+  if (len === 0) {
+    w.addUint16(0);
+    return;
+  }
+  if (len > 21_845) {
+    const byteLen = utf8ByteLength(value);
+    if (byteLen > 65535) {
+      throw new Error(`data limit is 65535 got ${byteLen}`);
+    }
+  }
+  const lengthPos = w.pos;
+  w.addUint16(0);
+  const written = w.addString(value);
+  const endPos = w.pos;
+  w.pos = lengthPos;
+  w.addUint16(written);
+  w.pos = endPos;
 }
 
 function assertServerReferenceAllowed(
@@ -533,7 +666,7 @@ function serializePubResponsePacket<T extends number>(
   type: ControlPacketType,
   flags: number,
   name: string,
-  reasonCodes: Record<string, T | string>,
+  reasonCodes: ReasonCodeTable<T>,
   packet: {
     readonly packet_identifier: number;
     readonly reason_code?: T;
@@ -562,7 +695,7 @@ function serializePubResponsePacket<T extends number>(
 function serializeAckListPacket<T extends number>(
   type: ControlPacketType,
   name: string,
-  reasonCodes: Record<string, T | string>,
+  reasonCodes: ReasonCodeTable<T>,
   packet: {
     readonly packet_identifier: number;
     readonly reason_codes: readonly T[];
@@ -678,7 +811,7 @@ export function serializeConnectPacket(
       tw.addUserProperties(p?.user_properties);
     });
 
-    w.addUTF8String(asTopic(packet.will.topic));
+    w.addValidatedUTF8String(asTopic(packet.will.topic));
     if (packet.will.payload === undefined) {
       w.addUint16(0);
     } else {
@@ -716,7 +849,7 @@ export function serializeConnAckPacket(
   );
   // 3.2.2.1 Connect Acknowledge Flags https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901077
   const connectReason = packet.connect_reason_code ?? ConnectReasonCode.Success;
-  checkReasonCode("CONNACK", connectReason, ConnectReasonCode);
+  checkReasonCode("CONNACK", connectReason, CONNECT_REASON_CODES);
   // [MQTT-3.2.2-2] Session Present must be 0 for a non-success reason code.
   const sessionPresent =
     connectReason === ConnectReasonCode.Success &&
@@ -805,17 +938,16 @@ export function serializeConnAckPacket(
   return w.finalizeMessage(ControlPacketType.ConnAck, 0);
 }
 
-/**
- * 3.3 Serializes a PUBLISH packet.
- * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901100}
- */
-export function serializePublishPacket(
+function serializePublishPacketInternal(
   packet: MakeSerializePacketType<PublishPacket>,
   w: Writer,
-  overrides?: {
-    topic?: Topic | "";
-    topic_alias?: number;
-  },
+  overrides:
+    | {
+        topic?: Topic | "";
+        topic_alias?: number;
+      }
+    | undefined,
+  asView: boolean,
 ): Uint8Array {
   w.beginMessage();
   const qos = packet.qos ?? QoS.At_most_once_delivery;
@@ -830,10 +962,11 @@ export function serializePublishPacket(
         "Invalid PUBLISH: topic cannot be empty unless topic_alias is set",
       );
     }
+    w.addUint16(0);
   } else {
     asTopic(effectiveTopic);
+    w.addValidatedUTF8String(effectiveTopic);
   }
-  w.addUTF8String(effectiveTopic);
 
   if (packet.packet_identifier !== undefined) {
     if (qos === QoS.At_most_once_delivery) {
@@ -887,18 +1020,35 @@ export function serializePublishPacket(
     (packet.dup ? 0b1000 : 0) | (qos << 1) | (packet.retain ? 0b0001 : 0);
 
   if (packet.payload === undefined) {
-    return w.finalizeMessage(ControlPacketType.Publish, flags);
+    return asView
+      ? w.finalizeMessageView(ControlPacketType.Publish, flags)
+      : w.finalizeMessage(ControlPacketType.Publish, flags);
+  }
+  if (typeof packet.payload === "string") {
+    if (packet.payload.length <= 1024) {
+      // Encode small/medium string payloads directly into the writer buffer
+      // via encodeInto without a temporary Uint8Array.
+      w.addString(packet.payload);
+      return asView
+        ? w.finalizeMessageView(ControlPacketType.Publish, flags)
+        : w.finalizeMessage(ControlPacketType.Publish, flags);
+    }
+    return w.finalizeMessageWithPayload(
+      ControlPacketType.Publish,
+      flags,
+      w.encodeString(packet.payload),
+    );
   }
   const payload =
-    typeof packet.payload === "string"
-      ? w.encodeString(packet.payload)
-      : packet.payload instanceof DataReader
-        ? packet.payload.asUint8Array()
-        : packet.payload;
+    packet.payload instanceof DataReader
+      ? packet.payload.asUint8Array()
+      : packet.payload;
   if (payload.byteLength < 256) {
     // For small payloads the single copy from the writer buffer is faster.
     w.addArray(payload);
-    return w.finalizeMessage(ControlPacketType.Publish, flags);
+    return asView
+      ? w.finalizeMessageView(ControlPacketType.Publish, flags)
+      : w.finalizeMessage(ControlPacketType.Publish, flags);
   }
   // For large payloads, append directly so the writer buffer does not grow to
   // (and retain) several times the payload size.
@@ -907,6 +1057,39 @@ export function serializePublishPacket(
     flags,
     payload,
   );
+}
+
+/**
+ * 3.3 Serializes a PUBLISH packet.
+ * @see {@link https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901100}
+ */
+export function serializePublishPacket(
+  packet: MakeSerializePacketType<PublishPacket>,
+  w: Writer,
+  overrides?: {
+    topic?: Topic | "";
+    topic_alias?: number;
+  },
+): Uint8Array {
+  return serializePublishPacketInternal(packet, w, overrides, false);
+}
+
+/**
+ * 3.3 Serializes a PUBLISH packet, returning a view into the writer's internal
+ * buffer for small/medium packets (valid only until `w` is reused).
+ * Large payloads still allocate an owned buffer so the writer does not retain
+ * an oversized internal buffer.
+ * @see {@link serializePublishPacket}
+ */
+export function serializePublishPacketView(
+  packet: MakeSerializePacketType<PublishPacket>,
+  w: Writer,
+  overrides?: {
+    topic?: Topic | "";
+    topic_alias?: number;
+  },
+): Uint8Array {
+  return serializePublishPacketInternal(packet, w, overrides, true);
 }
 
 /**
@@ -921,7 +1104,7 @@ export function serializePubAckPacket(
     ControlPacketType.PubAck,
     0,
     "PUBACK",
-    PubAckReasonCode,
+    PUBACK_REASON_CODES,
     packet,
     w,
   );
@@ -939,7 +1122,7 @@ export function serializePubRecPacket(
     ControlPacketType.PubRec,
     0,
     "PUBREC",
-    PubRecReasonCode,
+    PUBREC_REASON_CODES,
     packet,
     w,
   );
@@ -957,7 +1140,7 @@ export function serializePubRelPacket(
     ControlPacketType.PubRel,
     0b0010,
     "PUBREL",
-    PubRelReasonCode,
+    PUBREL_REASON_CODES,
     packet,
     w,
   );
@@ -975,7 +1158,7 @@ export function serializePubCompPacket(
     ControlPacketType.PubComp,
     0,
     "PUBCOMP",
-    PubCompReasonCode,
+    PUBCOMP_REASON_CODES,
     packet,
     w,
   );
@@ -1014,7 +1197,7 @@ export function serializeSubscribePacket(
 
   for (const s of packet.subscriptions) {
     const topicFilter = asTopicFilter(s.topic);
-    w.addUTF8String(topicFilter);
+    w.addValidatedUTF8String(topicFilter);
     // [MQTT-3.8.3-4] No Local is a Protocol Error on shared subscriptions.
     if (s.no_local && topicFilter.startsWith("$share/")) {
       throw new Error("no_local must not be set for a shared subscription");
@@ -1047,7 +1230,7 @@ export function serializeSubAckPacket(
   return serializeAckListPacket(
     ControlPacketType.SubAck,
     "SUBACK",
-    SubAckReasonCode,
+    SUBACK_REASON_CODES,
     packet,
     w,
   );
@@ -1074,7 +1257,7 @@ export function serializeUnsubscribePacket(
   }
 
   for (const f of packet.topic_filters) {
-    w.addUTF8String(asTopicFilter(f));
+    w.addValidatedUTF8String(asTopicFilter(f));
   }
 
   return w.finalizeMessage(ControlPacketType.Unsubscribe, 0b0010);
@@ -1091,7 +1274,7 @@ export function serializeUnsubAckPacket(
   return serializeAckListPacket(
     ControlPacketType.UnsubAck,
     "UNSUBACK",
-    UnsubAckReasonCode,
+    UNSUBACK_REASON_CODES,
     packet,
     w,
   );
@@ -1126,7 +1309,7 @@ export function serializeDisconnectPacket(
   w.beginMessage();
   const reason_code =
     packet.reason_code ?? DisconnectReasonCode.Normal_disconnection;
-  checkReasonCode("DISCONNECT", reason_code, DisconnectReasonCode);
+  checkReasonCode("DISCONNECT", reason_code, DISCONNECT_REASON_CODES);
   if (
     reason_code === DisconnectReasonCode.Normal_disconnection &&
     packet.properties === undefined
@@ -1164,7 +1347,7 @@ export function serializeAuthPacket(
 ): Uint8Array {
   w.beginMessage();
   const reason_code = packet.reason_code ?? AuthReasonCode.Success;
-  checkReasonCode("AUTH", reason_code, AuthReasonCode);
+  checkReasonCode("AUTH", reason_code, AUTH_REASON_CODES);
   if (
     reason_code === AuthReasonCode.Success &&
     packet.properties === undefined
