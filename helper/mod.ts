@@ -389,13 +389,7 @@ export class DataReader {
     }
 
     this.#buffer = sourceBytes;
-    this.#view =
-      sourceView ??
-      new DataView(
-        sourceBytes.buffer,
-        sourceBytes.byteOffset,
-        sourceBytes.byteLength,
-      );
+    this.#view = sourceView;
     this.#byteOffset = baseOffset + byteOffset;
     this.byteLength = byteLength;
     this.#isSharedBuffer = isShared;
@@ -430,42 +424,52 @@ export class DataReader {
 
   /** Reads an unsigned 8-bit integer and advances the position. */
   getUint8(): number {
-    return this.#view.getUint8(this.#advance(1));
+    return this.#buffer[this.#advance(1)] ?? 0;
   }
 
   /** Reads a signed 8-bit integer and advances the position. */
   getInt8(): number {
-    return this.#view.getInt8(this.#advance(1));
+    return ((this.#buffer[this.#advance(1)] ?? 0) << 24) >> 24;
   }
 
   /** Reads an unsigned 16-bit integer (big-endian by default) and advances the position. */
   getUint16(): number {
-    return this.#view.getUint16(this.#advance(2), this.littleEndian);
+    const pos = this.#advance(2);
+    const buf = this.#buffer;
+    if (this.littleEndian) {
+      return (buf[pos] ?? 0) | ((buf[pos + 1] ?? 0) << 8);
+    }
+    return ((buf[pos] ?? 0) << 8) | (buf[pos + 1] ?? 0);
   }
 
   /** Reads a signed 16-bit integer (big-endian by default) and advances the position. */
   getInt16(): number {
-    return this.#view.getInt16(this.#advance(2), this.littleEndian);
+    const pos = this.#advance(2);
+    const buf = this.#buffer;
+    const value = this.littleEndian
+      ? (buf[pos] ?? 0) | ((buf[pos + 1] ?? 0) << 8)
+      : ((buf[pos] ?? 0) << 8) | (buf[pos + 1] ?? 0);
+    return (value << 16) >> 16;
   }
 
   /** Reads an unsigned 32-bit integer (big-endian by default) and advances the position. */
   getUint32(): number {
-    return this.#view.getUint32(this.#advance(4), this.littleEndian);
+    return this.#readUint32At(this.#advance(4));
   }
 
   /** Reads a signed 32-bit integer (big-endian by default) and advances the position. */
   getInt32(): number {
-    return this.#view.getInt32(this.#advance(4), this.littleEndian);
+    return this.#readInt32At(this.#advance(4));
   }
 
   /** Reads a 32-bit IEEE 754 floating point (big-endian by default) and advances the position. */
   getFloat32(): number {
-    return this.#view.getFloat32(this.#advance(4), this.littleEndian);
+    return this.#getView().getFloat32(this.#advance(4), this.littleEndian);
   }
 
   /** Reads a 64-bit IEEE 754 floating point (big-endian by default) and advances the position. */
   getFloat64(): number {
-    return this.#view.getFloat64(this.#advance(8), this.littleEndian);
+    return this.#getView().getFloat64(this.#advance(8), this.littleEndian);
   }
 
   /**
@@ -473,12 +477,14 @@ export class DataReader {
    * @warning Values > Number.MAX_SAFE_INTEGER will lose precision. Use getBigUint64() for full precision.
    */
   getUint64(): number {
-    if (this.littleEndian) {
-      return Number(this.getBigUint64());
-    }
     const pos = this.#advance(8);
-    const high = this.#view.getUint32(pos);
-    const low = this.#view.getUint32(pos + 4);
+    if (this.littleEndian) {
+      const low = this.#readUint32At(pos);
+      const high = this.#readUint32At(pos + 4);
+      return high * 0x1_0000_0000 + low;
+    }
+    const high = this.#readUint32At(pos);
+    const low = this.#readUint32At(pos + 4);
     return high * 0x1_0000_0000 + low;
   }
 
@@ -487,73 +493,69 @@ export class DataReader {
    * @warning Values outside safe integer range will lose precision. Use getBigInt64() for full precision.
    */
   getInt64(): number {
-    if (this.littleEndian) {
-      return Number(this.getBigInt64());
-    }
     const pos = this.#advance(8);
-    const high = this.#view.getInt32(pos);
-    const low = this.#view.getUint32(pos + 4);
+    if (this.littleEndian) {
+      const low = this.#readUint32At(pos);
+      const high = this.#readInt32At(pos + 4);
+      return high * 0x1_0000_0000 + low;
+    }
+    const high = this.#readInt32At(pos);
+    const low = this.#readUint32At(pos + 4);
     return high * 0x1_0000_0000 + low;
   }
 
   /** Reads an unsigned 64-bit integer as a BigInt (full precision). */
   getBigUint64(): bigint {
-    return this.#view.getBigUint64(this.#advance(8), this.littleEndian);
+    return this.#getView().getBigUint64(this.#advance(8), this.littleEndian);
   }
 
   /** Reads a signed 64-bit integer as a BigInt (full precision). */
   getBigInt64(): bigint {
-    return this.#view.getBigInt64(this.#advance(8), this.littleEndian);
+    return this.#getView().getBigInt64(this.#advance(8), this.littleEndian);
   }
 
   /**
    * Reads an unsigned 64-bit integer, returning a number if safe, otherwise a BigInt.
-   * @note In little-endian mode this always returns a BigInt.
-   * @returns A number if the value is <= Number.MAX_SAFE_INTEGER (big-endian by default), otherwise a BigInt
+   * @returns A number if the value is <= Number.MAX_SAFE_INTEGER, otherwise a BigInt
    */
   getBigUintOrUint64(): number | bigint {
-    if (this.littleEndian) {
-      return this.getBigUint64();
-    }
     const pos = this.#advance(8);
-    const high = this.#view.getUint32(pos);
+    const littleEndian = this.littleEndian;
+    const high = this.#readUint32At(littleEndian ? pos + 4 : pos);
     // Checks if the value is a safe integer (<= 2 ** 53 - 1)
     // MAX_SAFE_INTEGER (2^53 - 1) has high 0x1FFFFF, which is < 0x200_000.
     // 2^53 (high 0x200_000) is unsafe.
     if (high < 0x200_000) {
-      const low = this.#view.getUint32(pos + 4);
+      const low = this.#readUint32At(littleEndian ? pos : pos + 4);
       return high * 0x1_0000_0000 + low;
     }
-    return this.#view.getBigUint64(pos);
+    return this.#getView().getBigUint64(pos, littleEndian);
   }
 
   /**
    * Reads a signed 64-bit integer, returning a number if safe, otherwise a BigInt.
-   * @note In little-endian mode this always returns a BigInt.
-   * @returns A number if the value is within safe integer range (big-endian by default), otherwise a BigInt
+   * @returns A number if the value is within safe integer range, otherwise a BigInt
    */
   getBigIntOrInt64(): number | bigint {
-    if (this.littleEndian) {
-      return this.getBigInt64();
-    }
     const pos = this.#advance(8);
-    const high = this.#view.getInt32(pos);
+    const littleEndian = this.littleEndian;
+    const high = this.#readInt32At(littleEndian ? pos + 4 : pos);
     // Checks if the value is a safe integer
     // MAX_SAFE_INTEGER (high 0x1FFFFF) is < 0x200_000.
     // > -0x200_000 handles down to -(2^53 - 2^32).
     if (high > -0x200_000 && high < 0x200_000) {
-      const low = this.#view.getUint32(pos + 4);
+      const low = this.#readUint32At(littleEndian ? pos : pos + 4);
       return high * 0x1_0000_0000 + low;
     }
     // MIN_SAFE_INTEGER is -(2^53 - 1). High is -0x200_000, Low is 1.
     // -2^53 (high -0x200_000, low 0) is unsafe.
     if (high === -0x200_000) {
-      const low = this.#view.getUint32(pos + 4);
+      const low = this.#readUint32At(littleEndian ? pos : pos + 4);
       if (low !== 0) {
         return high * 0x1_0000_0000 + low;
       }
     }
-    return this.#view.getBigInt64(pos);
+    return this.#getView().getBigInt64(pos, littleEndian);
   }
 
   /**
@@ -574,7 +576,8 @@ export class DataReader {
    */
   getUTF8String(byteLength: number): string {
     if (byteLength === 0) return "";
-    const arr = this.getUint8Array(byteLength);
+    const pos = this.#getReadPosition(byteLength);
+    const arr = this.#buffer.subarray(pos, pos + byteLength);
     try {
       const input = this.#isSharedBuffer ? arr.slice() : arr;
       return DataReader.textDecoder.decode(input);
@@ -615,6 +618,36 @@ export class DataReader {
     this.#pos = value;
   }
 
+  #getView(): DataView {
+    return (this.#view ??= new DataView(
+      this.#buffer.buffer,
+      this.#buffer.byteOffset,
+      this.#buffer.byteLength,
+    ));
+  }
+
+  #readInt32At(pos: number): number {
+    const buf = this.#buffer;
+    if (this.littleEndian) {
+      return (
+        (buf[pos] ?? 0) |
+        ((buf[pos + 1] ?? 0) << 8) |
+        ((buf[pos + 2] ?? 0) << 16) |
+        ((buf[pos + 3] ?? 0) << 24)
+      );
+    }
+    return (
+      ((buf[pos] ?? 0) << 24) |
+      ((buf[pos + 1] ?? 0) << 16) |
+      ((buf[pos + 2] ?? 0) << 8) |
+      (buf[pos + 3] ?? 0)
+    );
+  }
+
+  #readUint32At(pos: number): number {
+    return this.#readInt32At(pos) >>> 0;
+  }
+
   #advance(byteLength: number): number {
     if (this.#pos + byteLength > this.byteLength) {
       throw new IncompleteDataError(
@@ -650,12 +683,13 @@ export class DataReader {
    */
   #buffer: Uint8Array;
   /**
-   * If a DataReader is created from another DataReader, this will be the original DataView.
-   * If a DataReader is created from a Uint8Array, this will be a new DataView of the same buffer.
+   * Lazily created DataView over {@link #buffer}.
+   * If a DataReader is created from another DataReader that already allocated a DataView,
+   * this reuses the parent's DataView.
    * This member is private to ensure that only the data within the range from byteOffset
    * to byteOffset + byteLength is accessed.
    */
-  #view: DataView;
+  #view?: DataView;
   /**
    * A TextDecoder instance for UTF-8 string decoding.
    * This is a static property to avoid creating a new instance for every DataReader.
@@ -748,6 +782,20 @@ export class DataWriter {
 
   #resizeBuffer(newSize: number): void {
     const oldBytes = this.bytes;
+    const buf = oldBytes.buffer;
+
+    if (
+      this.pos > 0 &&
+      !isSharedArrayBuffer(buf) &&
+      oldBytes.byteOffset === 0 &&
+      oldBytes.byteLength === buf.byteLength &&
+      typeof (buf as { transfer?: unknown }).transfer === "function"
+    ) {
+      const buffer = buf.transfer(newSize);
+      this.view = new DataView(buffer);
+      this.bytes = new Uint8Array(buffer);
+      return;
+    }
 
     const buffer = new ArrayBuffer(newSize);
     this.view = new DataView(buffer);
@@ -758,46 +806,94 @@ export class DataWriter {
     }
   }
 
+  #reserve(byteLength: number): number {
+    const pos = this.pos;
+    const end = pos + byteLength;
+    if (!(pos >= 0 && end <= this.bytes.byteLength)) {
+      if (!this.automaticallyExtendBuffer || pos < 0 || !Number.isFinite(end)) {
+        throw new RangeError("Offset is outside the bounds of the DataView");
+      }
+      this.#resizeBuffer(Math.max(this.bytes.byteLength * 2, end));
+    }
+    return pos;
+  }
+
   /** Writes an unsigned 8-bit integer. */
   addUint8(value: number) {
-    this.ensureBufferSize(1);
-    this.view.setUint8(this.pos, value);
-    this.pos += 1;
+    const pos = this.#reserve(1);
+    this.bytes[pos] = value;
+    this.pos = pos + 1;
   }
 
   /** Writes a signed 8-bit integer. */
   addInt8(value: number) {
-    this.ensureBufferSize(1);
-    this.view.setInt8(this.pos, value);
-    this.pos += 1;
+    const pos = this.#reserve(1);
+    this.bytes[pos] = value;
+    this.pos = pos + 1;
   }
 
   /** Writes an unsigned 16-bit integer (big-endian by default). */
   addUint16(value: number) {
-    this.ensureBufferSize(2);
-    this.view.setUint16(this.pos, value, this.littleEndian);
-    this.pos += 2;
+    const pos = this.#reserve(2);
+    const bytes = this.bytes;
+    if (this.littleEndian) {
+      bytes[pos] = value;
+      bytes[pos + 1] = value >>> 8;
+    } else {
+      bytes[pos] = value >>> 8;
+      bytes[pos + 1] = value;
+    }
+    this.pos = pos + 2;
   }
 
   /** Writes a signed 16-bit integer (big-endian by default). */
   addInt16(value: number) {
-    this.ensureBufferSize(2);
-    this.view.setInt16(this.pos, value, this.littleEndian);
-    this.pos += 2;
+    const pos = this.#reserve(2);
+    const bytes = this.bytes;
+    if (this.littleEndian) {
+      bytes[pos] = value;
+      bytes[pos + 1] = value >>> 8;
+    } else {
+      bytes[pos] = value >>> 8;
+      bytes[pos + 1] = value;
+    }
+    this.pos = pos + 2;
   }
 
   /** Writes an unsigned 32-bit integer (big-endian by default). */
   addUint32(value: number) {
-    this.ensureBufferSize(4);
-    this.view.setUint32(this.pos, value, this.littleEndian);
-    this.pos += 4;
+    const pos = this.#reserve(4);
+    const bytes = this.bytes;
+    if (this.littleEndian) {
+      bytes[pos] = value;
+      bytes[pos + 1] = value >>> 8;
+      bytes[pos + 2] = value >>> 16;
+      bytes[pos + 3] = value >>> 24;
+    } else {
+      bytes[pos] = value >>> 24;
+      bytes[pos + 1] = value >>> 16;
+      bytes[pos + 2] = value >>> 8;
+      bytes[pos + 3] = value;
+    }
+    this.pos = pos + 4;
   }
 
   /** Writes a signed 32-bit integer (big-endian by default). */
   addInt32(value: number) {
-    this.ensureBufferSize(4);
-    this.view.setInt32(this.pos, value, this.littleEndian);
-    this.pos += 4;
+    const pos = this.#reserve(4);
+    const bytes = this.bytes;
+    if (this.littleEndian) {
+      bytes[pos] = value;
+      bytes[pos + 1] = value >>> 8;
+      bytes[pos + 2] = value >>> 16;
+      bytes[pos + 3] = value >>> 24;
+    } else {
+      bytes[pos] = value >>> 24;
+      bytes[pos + 1] = value >>> 16;
+      bytes[pos + 2] = value >>> 8;
+      bytes[pos + 3] = value;
+    }
+    this.pos = pos + 4;
   }
 
   /** Writes a 32-bit IEEE 754 floating point (big-endian by default). */
@@ -886,6 +982,22 @@ export class DataWriter {
    */
   addArray(values: ArrayLike<number>) {
     const size = values.length;
+    if (
+      this.automaticallyExtendBuffer &&
+      this.pos + size > this.bytes.byteLength
+    ) {
+      // Snapshot if `values` views this writer's buffer before `transfer()` detaches it.
+      const source =
+        ArrayBuffer.isView(values) && values.buffer === this.bytes.buffer
+          ? values instanceof Uint8Array
+            ? values.slice()
+            : Array.from(values)
+          : values;
+      this.ensureBufferSize(size);
+      this.bytes.set(source, this.pos);
+      this.pos += size;
+      return;
+    }
     this.ensureBufferSize(size);
     this.bytes.set(values, this.pos);
     this.pos += size;

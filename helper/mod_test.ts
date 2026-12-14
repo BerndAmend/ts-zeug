@@ -408,26 +408,50 @@ test("DataReader littleEndian: reads 64-bit values", () => {
   assertEquals(e.getUint64(), Number.MAX_SAFE_INTEGER);
 });
 
-test("DataReader littleEndian: getBigUintOrUint64/getBigIntOrInt64 always return BigInt", () => {
+test("DataReader littleEndian: getBigUintOrUint64/getBigIntOrInt64 return number for safe ints and BigInt outside safe range", () => {
   const writer = new DataWriter({
-    bufferSize: 64,
+    bufferSize: 128,
     automaticallyExtendBuffer: true,
     littleEndian: true,
   });
+  writer.addUint64(0);
   writer.addUint64(5);
+  writer.addUint64(Number.MAX_SAFE_INTEGER);
+  writer.addBigUint64(2n ** 53n);
+  writer.addBigUint64(2n ** 64n - 1n);
+
+  writer.addInt64(0);
   writer.addInt64(-3);
-  writer.addUint64(2 ** 53 - 1);
-  writer.addInt64(-(2 ** 53 - 1));
+  writer.addInt64(Number.MAX_SAFE_INTEGER);
+  writer.addBigInt64(2n ** 53n);
+  writer.addInt64(-(2 ** 53 - 2 ** 32));
+  writer.addInt64(-(2 ** 53 - 2 ** 32) - 1);
+  writer.addInt64(Number.MIN_SAFE_INTEGER);
+  writer.addBigInt64(-(2n ** 53n));
+  writer.addBigInt64(-(2n ** 63n));
+
   const reader = new DataReader(
     writer.getBufferView(),
     undefined,
     undefined,
     true,
   );
-  assertEquals(reader.getBigUintOrUint64(), 5n);
-  assertEquals(reader.getBigIntOrInt64(), -3n);
-  assertEquals(reader.getBigUintOrUint64(), BigInt(2 ** 53 - 1));
-  assertEquals(reader.getBigIntOrInt64(), BigInt(-(2 ** 53 - 1)));
+  assertEquals(reader.getBigUintOrUint64(), 0);
+  assertEquals(reader.getBigUintOrUint64(), 5);
+  assertEquals(reader.getBigUintOrUint64(), Number.MAX_SAFE_INTEGER);
+  assertEquals(reader.getBigUintOrUint64(), 2n ** 53n);
+  assertEquals(reader.getBigUintOrUint64(), 2n ** 64n - 1n);
+
+  assertEquals(reader.getBigIntOrInt64(), 0);
+  assertEquals(reader.getBigIntOrInt64(), -3);
+  assertEquals(reader.getBigIntOrInt64(), Number.MAX_SAFE_INTEGER);
+  assertEquals(reader.getBigIntOrInt64(), 2n ** 53n);
+  assertEquals(reader.getBigIntOrInt64(), -(2 ** 53 - 2 ** 32));
+  assertEquals(reader.getBigIntOrInt64(), -(2 ** 53 - 2 ** 32) - 1);
+  assertEquals(reader.getBigIntOrInt64(), Number.MIN_SAFE_INTEGER);
+  assertEquals(reader.getBigIntOrInt64(), -(2n ** 53n));
+  assertEquals(reader.getBigIntOrInt64(), -(2n ** 63n));
+  assertEquals(reader.hasMoreData, false);
 });
 
 test("DataReader littleEndian: getDataReader inherits endianness", () => {
@@ -551,14 +575,14 @@ test("DataWriter and DataReader: little-endian roundtrip", () => {
   assertEquals(reader.getBigInt64(), 2n ** 62n);
   assertEquals(reader.getBigInt64(), -(2n ** 62n));
 
-  // In little-endian mode these always return a BigInt
+  // Safe integers return numbers; values outside safe range return BigInt
   assertEquals(reader.getBigUintOrUint64(), 2n ** 64n - 1n);
-  assertEquals(reader.getBigUintOrUint64(), 2n ** 52n);
-  assertEquals(reader.getBigUintOrUint64(), 2n ** 53n - 1n);
+  assertEquals(reader.getBigUintOrUint64(), 2 ** 52);
+  assertEquals(reader.getBigUintOrUint64(), 2 ** 53 - 1);
   assertEquals(reader.getBigIntOrInt64(), 2n ** 63n - 1n);
-  assertEquals(reader.getBigIntOrInt64(), 2n ** 52n);
+  assertEquals(reader.getBigIntOrInt64(), 2 ** 52);
   assertEquals(reader.getBigIntOrInt64(), -(2n ** 62n));
-  assertEquals(reader.getBigIntOrInt64(), -(2n ** 52n));
+  assertEquals(reader.getBigIntOrInt64(), -(2 ** 52));
 
   // Float
   assertEquals(Math.abs(reader.getFloat32() - 1.2345) < 1e-6, true);
@@ -817,4 +841,171 @@ test("DataReader: getUTF8String(0) returns empty string without advancing pos", 
   assertEquals(reader.getUTF8String(2), "ab");
   assertEquals(reader.getUTF8String(0), "");
   assertEquals(reader.pos, 2);
+});
+
+test("DataReader: getUTF8String ASCII strings across boundary lengths", () => {
+  const decoderSpy = vi.spyOn(DataReader.textDecoder, "decode");
+  try {
+    for (const len of [
+      0, 1, 3, 4, 7, 8, 12, 15, 16, 32, 47, 48, 49, 64, 65, 128,
+    ]) {
+      let expected = "";
+      const bytes = new Uint8Array(len + 4);
+      for (let i = 0; i < len; i++) {
+        const code = (i * 13) & 0x7f; // includes 0x00 (NUL) and 0x7f (DEL)
+        bytes[i + 2] = code;
+        expected += String.fromCharCode(code);
+      }
+      const reader = new DataReader(bytes, 2, len);
+      decoderSpy.mockClear();
+      assertEquals(reader.getUTF8String(len), expected);
+      assertEquals(reader.pos, len);
+      if (len === 0) {
+        expect(decoderSpy).not.toHaveBeenCalled();
+      } else {
+        expect(decoderSpy).toHaveBeenCalledTimes(1);
+      }
+    }
+  } finally {
+    decoderSpy.mockRestore();
+  }
+});
+
+test("DataReader: getUTF8String non-ASCII, BOM preservation, and fatal invalid UTF-8", () => {
+  const encoder = new TextEncoder();
+
+  // Non-ASCII at start, middle, and end across short and long strings
+  for (const text of [
+    "é",
+    "éabcdefg",
+    "abcdéfgh",
+    "0123456789abcdef🚀",
+    "\ufeffhello",
+    "a".repeat(45) + "é",
+    "a".repeat(63) + "é",
+  ]) {
+    const encoded = encoder.encode(text);
+    const reader = new DataReader(encoded);
+    assertEquals(reader.getUTF8String(encoded.byteLength), text);
+    assertEquals(reader.hasMoreData, false);
+  }
+
+  // Invalid UTF-8 throws and rewinds pos for both short and long strings
+  const invalidShort = new Uint8Array([0x61, 0x62, 0x80, 0x63]); // lone continuation byte
+  const shortReader = new DataReader(invalidShort);
+  assertEquals(shortReader.getUint8(), 0x61);
+  assertThrows(() => shortReader.getUTF8String(3), TypeError);
+  assertEquals(shortReader.pos, 1);
+
+  const invalidInChunk8 = new Uint8Array([
+    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0xff,
+  ]);
+  const chunk8Reader = new DataReader(invalidInChunk8);
+  assertThrows(() => chunk8Reader.getUTF8String(8), TypeError);
+  assertEquals(chunk8Reader.pos, 0);
+
+  const invalidLong = new Uint8Array(80).fill(0x41);
+  invalidLong[79] = 0xc0;
+  const longReader = new DataReader(invalidLong);
+  assertThrows(() => longReader.getUTF8String(80), TypeError);
+  assertEquals(longReader.pos, 0);
+
+  // Invalid byteLength arguments throw RangeError
+  assertThrows(() => shortReader.getUTF8String(-1), RangeError);
+  assertThrows(() => shortReader.getUTF8String(1.5), RangeError);
+});
+
+test("DataReader: lazy DataView avoids allocation for integer/string reads", () => {
+  const originalDataView = globalThis.DataView;
+  let allocations = 0;
+  const TrackingDataView = new Proxy(originalDataView, {
+    construct(target, argArray, newTarget) {
+      allocations += 1;
+      return Reflect.construct(target, argArray, newTarget) as DataView;
+    },
+  });
+  globalThis.DataView = TrackingDataView;
+  try {
+    const buf = new Uint8Array(32);
+    const dv = new originalDataView(buf.buffer);
+    dv.setUint8(0, 0xab);
+    dv.setInt8(1, -42);
+    dv.setUint16(2, 0x1234, false);
+    dv.setInt16(4, -1234, false);
+    dv.setUint32(6, 0xdeadbeef, false);
+    dv.setInt32(10, -100_000, false);
+    dv.setUint32(14, 0x001fffff, false);
+    dv.setUint32(18, 0xffffffff, false);
+    buf.set([0x68, 0x69], 22);
+    dv.setFloat64(24, 3.14159, false);
+
+    const reader = new DataReader(buf);
+    assertEquals(reader.getUint8(), 0xab);
+    assertEquals(reader.getInt8(), -42);
+    assertEquals(reader.getUint16(), 0x1234);
+    assertEquals(reader.getInt16(), -1234);
+    assertEquals(reader.getUint32(), 0xdeadbeef);
+    assertEquals(reader.getInt32(), -100_000);
+    assertEquals(reader.getBigUintOrUint64(), Number.MAX_SAFE_INTEGER);
+    assertEquals(reader.getUTF8String(2), "hi");
+    assertEquals(allocations, 0);
+
+    // Float read lazily allocates DataView once
+    assertEquals(reader.getFloat64(), 3.14159);
+    assertEquals(allocations, 1);
+
+    // Sub-reader inherits parent's already-allocated DataView without reallocating
+    reader.pos = 24;
+    const sub = reader.getDataReader(8);
+    assertEquals(sub.getFloat64(), 3.14159);
+    assertEquals(allocations, 1);
+  } finally {
+    globalThis.DataView = originalDataView;
+  }
+});
+
+test("DataWriter: resize uses ArrayBuffer.prototype.transfer() and handles fallback and self-append", () => {
+  const writer = new DataWriter({
+    bufferSize: 4,
+    automaticallyExtendBuffer: true,
+  });
+  writer.addUint32(0x11223344);
+  const initialBuffer = writer.getBufferView().buffer as ArrayBuffer;
+  assertEquals(initialBuffer.detached, false);
+
+  // Trigger resize: transfer() detaches old buffer and preserves bytes
+  writer.addUint32(0x55667788);
+  assertEquals(initialBuffer.detached, true);
+  assertEquals(
+    Array.from(writer.getBufferView()),
+    [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+  );
+
+  // Self-append across resize must not fail or read from detached buffer
+  writer.addArray(writer.getBufferView());
+  assertEquals(
+    Array.from(writer.getBufferView()),
+    [
+      0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x11, 0x22, 0x33, 0x44,
+      0x55, 0x66, 0x77, 0x88,
+    ],
+  );
+
+  // Fallback path when transfer() is unavailable
+  const fallbackWriter = new DataWriter({
+    bufferSize: 4,
+    automaticallyExtendBuffer: true,
+  });
+  fallbackWriter.addUint32(0xaabbccdd);
+  const oldBuf = fallbackWriter.getBufferView().buffer as ArrayBuffer;
+  Object.defineProperty(oldBuf, "transfer", {
+    value: undefined,
+    configurable: true,
+  });
+  fallbackWriter.addUint32(0x01020304);
+  assertEquals(oldBuf.detached, false);
+  assertEquals(
+    Array.from(fallbackWriter.getBufferView()),
+    [0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04],
+  );
 });

@@ -156,6 +156,8 @@ export function connectUnix(
   return connectNet({ path }, signal);
 }
 
+const READABLE_HIGH_WATER_MARK = 128 * 1024;
+
 /**
  * Wraps a Node.js socket into Web-standard Readable and Writable streams.
  * @param socket - The Node.js socket instance
@@ -192,58 +194,61 @@ export function wrapSocket(socket: Socket | TLSSocket): NodeLowLevelConnection {
     }
   };
 
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      const onError = (err: Error) => {
-        closeReadable(controller, err);
-      };
-      const onData = (chunk: Uint8Array) => {
-        if (closed) return;
-        controller.enqueue(
-          new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
-        );
-        // Apply backpressure: pause the socket until the consumer reads again.
-        const desiredSize = controller.desiredSize;
-        if (desiredSize !== null && desiredSize <= 0) {
-          socket.pause();
+  const readable = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        const onError = (err: Error) => {
+          closeReadable(controller, err);
+        };
+        const onData = (chunk: Uint8Array) => {
+          if (closed) return;
+          controller.enqueue(
+            new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+          );
+          // Apply backpressure: pause the socket until the consumer reads again.
+          const desiredSize = controller.desiredSize;
+          if (desiredSize !== null && desiredSize <= 0) {
+            socket.pause();
+          }
+        };
+        // A locally destroyed socket emits `close` without `end`/`error`.
+        const onClose = () => {
+          closeReadable(controller);
+        };
+        cleanupReadable = () => {
+          socket.off("data", onData);
+          socket.off("end", onClose);
+          socket.off("close", onClose);
+          socket.off("error", onError);
+        };
+
+        if (socket.destroyed) {
+          guardDestroyedSocketError(socket);
+          closeReadable(controller, socket.errored ?? undefined);
+          return;
         }
-      };
-      // A locally destroyed socket emits `close` without `end`/`error`.
-      const onClose = () => {
-        closeReadable(controller);
-      };
-      cleanupReadable = () => {
-        socket.off("data", onData);
-        socket.off("end", onClose);
-        socket.off("close", onClose);
-        socket.off("error", onError);
-      };
+        if (socket.readableEnded) {
+          closeReadable(controller);
+          return;
+        }
 
-      if (socket.destroyed) {
+        socket.on("error", onError);
+        socket.on("data", onData);
+        socket.on("end", onClose);
+        socket.on("close", onClose);
+      },
+      pull() {
+        if (!closed) socket.resume();
+      },
+      cancel() {
+        closed = true;
+        cleanupReadable();
         guardDestroyedSocketError(socket);
-        closeReadable(controller, socket.errored ?? undefined);
-        return;
-      }
-      if (socket.readableEnded) {
-        closeReadable(controller);
-        return;
-      }
-
-      socket.on("error", onError);
-      socket.on("data", onData);
-      socket.on("end", onClose);
-      socket.on("close", onClose);
+        socket.destroy();
+      },
     },
-    pull() {
-      if (!closed) socket.resume();
-    },
-    cancel() {
-      closed = true;
-      cleanupReadable();
-      guardDestroyedSocketError(socket);
-      socket.destroy();
-    },
-  });
+    new ByteLengthQueuingStrategy({ highWaterMark: READABLE_HIGH_WATER_MARK }),
+  );
 
   let cleanupWritable = () => {
     // Replaced once writable.start() attaches listeners.

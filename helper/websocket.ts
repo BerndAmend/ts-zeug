@@ -273,6 +273,10 @@ export class WebSocketSource {
   }
 }
 
+const MAX_BUFFERED_AMOUNT = 1024 * 1024;
+const INITIAL_BACKPRESSURE_DELAY_MS = 1;
+const MAX_BACKPRESSURE_DELAY_MS = 10;
+
 export class WebSocketSink {
   #ws: WebSocket;
   #signal?: AbortSignal;
@@ -307,7 +311,7 @@ export class WebSocketSink {
     this.#ws.addEventListener("error", onError);
   }
 
-  #waitTick(): Promise<void> {
+  #waitTick(delayMs: number): Promise<void> {
     const signal = this.#writeSignal;
     if (signal?.aborted) {
       return Promise.reject(abortReason(signal));
@@ -335,7 +339,7 @@ export class WebSocketSink {
       };
       const timer = setTimeout(() => {
         settle();
-      }, 10);
+      }, delayMs);
       signal?.addEventListener("abort", onAbort, { once: true });
       this.#ws.addEventListener("close", onClose, { once: true });
       this.#ws.addEventListener("error", onError, { once: true });
@@ -343,11 +347,13 @@ export class WebSocketSink {
   }
 
   async #waitForBufferDrain(maxBufferedAmount: number): Promise<void> {
+    let delayMs = INITIAL_BACKPRESSURE_DELAY_MS;
     while (
       this.#ws.readyState === WebSocket.OPEN &&
       this.#ws.bufferedAmount > maxBufferedAmount
     ) {
-      await this.#waitTick();
+      await this.#waitTick(delayMs);
+      delayMs = delayMs < 4 ? delayMs * 2 : MAX_BACKPRESSURE_DELAY_MS;
     }
     if (this.#writeSignal?.aborted) throw abortReason(this.#writeSignal);
   }
@@ -423,8 +429,24 @@ export class WebSocketSink {
     });
   }
 
-  async write(chunk: Parameters<WebSocket["send"]>[0]) {
-    await this.#waitForBufferDrain(1024 * 1024);
+  write(chunk: Parameters<WebSocket["send"]>[0]): void | Promise<void> {
+    if (this.#writeSignal?.aborted) {
+      return Promise.reject(abortReason(this.#writeSignal));
+    }
+    if (this.#ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("The WebSocket is not open"));
+    }
+    if (this.#ws.bufferedAmount <= MAX_BUFFERED_AMOUNT) {
+      this.#ws.send(chunk);
+      return;
+    }
+    return this.#writeAfterDrain(chunk);
+  }
+
+  async #writeAfterDrain(
+    chunk: Parameters<WebSocket["send"]>[0],
+  ): Promise<void> {
+    await this.#waitForBufferDrain(MAX_BUFFERED_AMOUNT);
     if (this.#ws.readyState !== WebSocket.OPEN) {
       throw new Error("The WebSocket is not open");
     }

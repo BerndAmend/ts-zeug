@@ -387,3 +387,69 @@ test("WebSocketSink: close() rejects immediately if socket closes while buffered
     vi.useRealTimers();
   }
 });
+
+test("WebSocketSink: write() takes synchronous fast path below threshold and async path on backpressure", async () => {
+  vi.useFakeTimers();
+  try {
+    const ws = new MockWebSocket(WebSocket.OPEN);
+    const sink = new WebSocketSink(ws.asWebSocket());
+
+    // Below 1 MiB: synchronous fast path returns undefined (no Promise allocation)
+    ws.bufferedAmount = 1024 * 1024;
+    const syncResult = sink.write("fast");
+    assertEquals(syncResult, undefined);
+    assertEquals(ws.sent, ["fast"]);
+
+    // Above 1 MiB: returns a Promise and waits until buffer drains
+    ws.bufferedAmount = 1024 * 1024 + 1;
+    const asyncResult = sink.write("slow");
+    expect(asyncResult).toBeInstanceOf(Promise);
+    assertEquals(ws.sent, ["fast"]);
+
+    ws.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(1);
+    await asyncResult;
+    assertEquals(ws.sent, ["fast", "slow"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("WebSocketSink: close() drain uses adaptive backoff (1ms -> 2ms -> 4ms -> 10ms cap)", async () => {
+  vi.useFakeTimers();
+  try {
+    const ws = new MockWebSocket(WebSocket.OPEN);
+    ws.bufferedAmount = 512;
+    ws.onCloseCall = () => {
+      ws.emitClose(true, 1000);
+    };
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const writable = new WritableStream(new WebSocketSink(ws.asWebSocket()));
+      let closed = false;
+      const closePromise = writable.close().then(() => {
+        closed = true;
+      });
+
+      // Let 1ms, 2ms, 4ms, 10ms, 10ms timers schedule
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(1); // fires 1ms, schedules 2ms
+      await vi.advanceTimersByTimeAsync(2); // fires 2ms, schedules 4ms
+      await vi.advanceTimersByTimeAsync(4); // fires 4ms, schedules 10ms
+      await vi.advanceTimersByTimeAsync(10); // fires 10ms, schedules 10ms
+      assertEquals(closed, false);
+
+      const delays = setTimeoutSpy.mock.calls.map((call) => call[1]);
+      assertEquals(delays, [1, 2, 4, 10, 10]);
+
+      ws.bufferedAmount = 0;
+      await vi.advanceTimersByTimeAsync(10);
+      await closePromise;
+      assertEquals(closed, true);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});

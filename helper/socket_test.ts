@@ -19,6 +19,8 @@ class FakeSocket extends EventEmitter {
   writableFinished = false;
   errored: Error | null = null;
   paused = false;
+  pauseCalls = 0;
+  resumeCalls = 0;
   noDelay = false;
   destroyCalls = 0;
   endCalls = 0;
@@ -33,11 +35,13 @@ class FakeSocket extends EventEmitter {
 
   pause(): this {
     this.paused = true;
+    this.pauseCalls += 1;
     return this;
   }
 
   resume(): this {
     this.paused = false;
+    this.resumeCalls += 1;
     return this;
   }
 
@@ -323,6 +327,38 @@ test("wrapSocket: readable.cancel() removes listeners and absorbs queued destroy
   assertEquals(fake.listenerCount("close"), 0);
 });
 
+test("wrapSocket: readable applies byte-length backpressure at 128 KiB highWaterMark", async () => {
+  const fake = new FakeSocket();
+  const { readable } = wrapSocket(fake.asSocket());
+
+  // Small chunks below 128 KiB must not pause the socket
+  fake.emit("data", new Uint8Array(1024));
+  fake.emit("data", new Uint8Array(64 * 1024));
+  assertEquals(fake.paused, false);
+  assertEquals(fake.pauseCalls, 0);
+
+  // Exceeding 128 KiB total queued bytes pauses the socket
+  fake.emit("data", new Uint8Array(64 * 1024));
+  assertEquals(fake.paused, true);
+  assertEquals(fake.pauseCalls, 1);
+
+  // Reading drains below 128 KiB and resumes the socket
+  const reader = readable.getReader();
+  const c1 = await reader.read();
+  assertEquals(c1.value?.byteLength, 1024);
+  // Still 128 KiB queued (desiredSize === 0), so socket remains paused
+  assertEquals(fake.paused, true);
+
+  const c2 = await reader.read();
+  assertEquals(c2.value?.byteLength, 64 * 1024);
+  // Now 64 KiB queued (< 128 KiB), so pull() resumes the socket
+  assertEquals(fake.paused, false);
+
+  const c3 = await reader.read();
+  assertEquals(c3.value?.byteLength, 64 * 1024);
+  await reader.cancel();
+});
+
 test("wrapSocket: already-destroyed socket absorbs queued error and closes/errors cleanly", async () => {
   const fake = new FakeSocket();
   const destroyErr = new Error("already destroyed");
@@ -343,4 +379,36 @@ test("wrapSocket: already-destroyed socket absorbs queued error and closes/error
   });
   assertEquals(fake.listenerCount("error"), 0);
   assertEquals(fake.listenerCount("close"), 0);
+});
+
+test("wrapSocket: readable applies byte-length backpressure at 128 KiB highWaterMark", async () => {
+  const fake = new FakeSocket();
+  const { readable } = wrapSocket(fake.asSocket());
+
+  // Small chunks below 128 KiB must not pause the socket
+  fake.emit("data", new Uint8Array(1024));
+  fake.emit("data", new Uint8Array(64 * 1024));
+  assertEquals(fake.paused, false);
+  assertEquals(fake.pauseCalls, 0);
+
+  // Exceeding 128 KiB total queued bytes pauses the socket
+  fake.emit("data", new Uint8Array(64 * 1024));
+  assertEquals(fake.paused, true);
+  assertEquals(fake.pauseCalls, 1);
+
+  // Reading drains below 128 KiB and resumes the socket
+  const reader = readable.getReader();
+  const c1 = await reader.read();
+  assertEquals(c1.value?.byteLength, 1024);
+  // Still 128 KiB queued (desiredSize === 0), so socket remains paused
+  assertEquals(fake.paused, true);
+
+  const c2 = await reader.read();
+  assertEquals(c2.value?.byteLength, 64 * 1024);
+  // Now 64 KiB queued (< 128 KiB), so pull() resumes the socket
+  assertEquals(fake.paused, false);
+
+  const c3 = await reader.read();
+  assertEquals(c3.value?.byteLength, 64 * 1024);
+  await reader.cancel();
 });
