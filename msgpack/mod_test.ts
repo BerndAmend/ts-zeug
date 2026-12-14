@@ -1,7 +1,7 @@
 /**
  * Copyright 2023-2026 Bernd Amend. MIT license.
  */
-import { expect, test, vi } from "vitest";
+import { test } from "vitest";
 import { assert, assertEquals, assertThrows } from "../test_util.ts";
 import { deserialize, serialize, Serializer } from "./mod.ts";
 import {
@@ -596,31 +596,26 @@ test("msgpack: duplicate string keys decode to plain object (last wins)", () => 
 
 test("msgpack: validates 32-bit length before allocating buffer", () => {
   const s = new Serializer({ bufferSize: 16 });
-  const spy = vi.spyOn(DataWriter.prototype, "ensureBufferSize");
-  try {
-    const fakeHuge = Object.create(Uint8Array.prototype) as Uint8Array;
-    Object.defineProperty(fakeHuge, "byteLength", { value: 2 ** 32 });
+  const fakeHuge = Object.create(Uint8Array.prototype) as Uint8Array;
+  Object.defineProperty(fakeHuge, "byteLength", { value: 2 ** 32 });
 
-    assertThrows(
-      () => {
-        s.addBinary(fakeHuge);
-      },
-      Error,
-      "binary length exceeds",
-    );
-    expect(spy).not.toHaveBeenCalled();
+  assertThrows(
+    () => {
+      s.addBinary(fakeHuge);
+    },
+    Error,
+    "binary length exceeds",
+  );
+  assertEquals(s.getBufferView().buffer.byteLength, 16);
 
-    assertThrows(
-      () => {
-        s.addExt(1, fakeHuge);
-      },
-      Error,
-      "extension data length exceeds",
-    );
-    expect(spy).not.toHaveBeenCalled();
-  } finally {
-    spy.mockRestore();
-  }
+  assertThrows(
+    () => {
+      s.addExt(1, fakeHuge);
+    },
+    Error,
+    "extension data length exceeds",
+  );
+  assertEquals(s.getBufferView().buffer.byteLength, 16);
 });
 
 test("msgpack: Serializer.add rolls back buffer position on errors", () => {
@@ -696,4 +691,369 @@ test("msgpack: serialize right-sizes buffer and forwards options", () => {
   // nil (0xc0) intentionally decodes to undefined
   assertEquals(deserialize(Uint8Array.of(0xc0)), undefined);
   assertEquals(deserialize(serialize(null)), undefined);
+});
+
+test("msgpack: ASCII and non-ASCII strings across all header length boundaries", () => {
+  const check = (str: string, expectedFirstByte: number) => {
+    const encoded = serialize(str);
+    assertEquals(encoded[0], expectedFirstByte);
+    assertEquals(deserialize(encoded), str);
+  };
+
+  // Empty & short ASCII lengths (fixstr 0..31)
+  for (let len = 0; len <= 31; len++) {
+    check("a".repeat(len), 0xa0 | len);
+  }
+  // ASCII boundaries: 32, 48, 49, 255, 256, 65535, 65536
+  check("a".repeat(32), 0xd9);
+  check("a".repeat(48), 0xd9);
+  check("a".repeat(49), 0xd9);
+  check("a".repeat(255), 0xd9);
+  check("a".repeat(256), 0xda);
+  check("a".repeat(65535), 0xda);
+  check("a".repeat(65536), 0xdb);
+
+  // Non-ASCII strings crossing 31 -> 32, 255 -> 256, 65535 -> 65536 byte boundaries
+  // 2-byte UTF-8 ("ä")
+  check("ä".repeat(15) + "a", 0xa0 | 31); // 31 bytes (fixstr)
+  check("ä".repeat(16), 0xd9); // 32 bytes (str_8, UTF-16 len 16 < 32)
+  check("ä".repeat(127) + "a", 0xd9); // 255 bytes (str_8)
+  check("ä".repeat(128), 0xda); // 256 bytes (str_16, UTF-16 len 128 <= 255)
+  check("ä".repeat(32767) + "a", 0xda); // 65535 bytes (str_16)
+  check("ä".repeat(32768), 0xdb); // 65536 bytes (str_32, UTF-16 len 32768 <= 65535)
+
+  // 3-byte UTF-8 ("€")
+  check("€".repeat(10) + "a", 0xa0 | 31); // 31 bytes (fixstr)
+  check("€".repeat(11), 0xd9); // 33 bytes (str_8)
+  check("€".repeat(85), 0xd9); // 255 bytes (str_8)
+  check("€".repeat(85) + "a", 0xda); // 256 bytes (str_16)
+  check("€".repeat(21845), 0xda); // 65535 bytes (str_16)
+  check("€".repeat(21845) + "a", 0xdb); // 65536 bytes (str_32)
+
+  // 4-byte UTF-8 surrogate pairs ("😀")
+  check("😀".repeat(7) + "aaa", 0xa0 | 31); // 31 bytes (fixstr)
+  check("😀".repeat(8), 0xd9); // 32 bytes (str_8)
+  check("😀".repeat(63) + "aaa", 0xd9); // 255 bytes (str_8)
+  check("😀".repeat(64), 0xda); // 256 bytes (str_16)
+  check("😀".repeat(16383) + "aaa", 0xda); // 65535 bytes (str_16)
+  check("😀".repeat(16384), 0xdb); // 65536 bytes (str_32)
+
+  // ASCII prefix with non-ASCII character at the very end
+  check("a".repeat(29) + "ä", 0xa0 | 31);
+  check("a".repeat(30) + "ä", 0xd9);
+  check("a".repeat(46) + "ä", 0xd9);
+
+  // Leading UTF-8 BOM round-trips unchanged
+  check("\uFEFFhello", 0xa0 | 8);
+
+  // Fixed-size buffer fits actual UTF-8 length even when 3x worst-case exceeds capacity
+  const fixed = new Serializer({
+    bufferSize: 5,
+    automaticallyExtendBuffer: false,
+  });
+  fixed.addString("äbc"); // 1 header + 4 UTF-8 bytes = 5 bytes
+  assertEquals(deserialize(fixed.getBufferView()), "äbc");
+  fixed.reset();
+  assertThrows(() => {
+    fixed.addString("äbcd"); // 1 header + 5 UTF-8 bytes = 6 bytes > 5
+  }, RangeError);
+});
+
+test("msgpack: invalid UTF-8 is rejected on decode (short and long)", () => {
+  const invalidPayloads: Uint8Array[] = [
+    Uint8Array.of(0x80), // stray continuation byte
+    Uint8Array.of(0xff), // invalid byte
+    Uint8Array.of(0x61, 0x62, 0xc3), // truncated 2-byte sequence after ASCII
+    Uint8Array.of(0xc3, 0x28), // invalid 2-byte continuation
+    Uint8Array.of(0xc0, 0xaf), // overlong encoding
+    Uint8Array.of(0xed, 0xa0, 0x80), // UTF-8 encoded lone surrogate
+    Uint8Array.of(0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x80), // invalid byte after ASCII prefix
+  ];
+
+  for (const payload of invalidPayloads) {
+    // fixstr (fatal TextDecoder)
+    const msg = new Uint8Array(1 + payload.length);
+    msg[0] = 0xa0 | payload.length;
+    msg.set(payload, 1);
+    assertThrows(() => deserialize(msg), TypeError);
+
+    // DataReader position must be preserved on invalid UTF-8
+    const reader = new DataReader(msg);
+    assertThrows(() => deserialize(reader), TypeError);
+    assertEquals(reader.pos, 0);
+  }
+
+  // Long string (str_8) with invalid UTF-8 byte at the end
+  const longBad = new Uint8Array(2 + 80);
+  longBad[0] = 0xd9;
+  longBad[1] = 80;
+  longBad.fill(0x61, 2, 81);
+  longBad[81] = 0xff;
+  assertThrows(() => deserialize(longBad), TypeError);
+});
+
+test("msgpack: re-entrant serialize and deserialize work cleanly", () => {
+  // Re-entrant serialize() inside a property getter
+  const obj = {
+    a: "before",
+    get nested(): Uint8Array {
+      return serialize({ inner: "hello", count: 7 });
+    },
+    b: "after",
+  };
+  const encoded = serialize(obj);
+  const decoded = deserialize(encoded) as {
+    a: string;
+    nested: Uint8Array;
+    b: string;
+  };
+  assertEquals(decoded.a, "before");
+  assertEquals(decoded.b, "after");
+  assertEquals(deserialize(decoded.nested), { inner: "hello", count: 7 });
+
+  // Throwing inside a re-entrant getter must not leave sharedSerializer stuck in-use
+  const badObj = {
+    get boom(): unknown {
+      serialize("nested-ok");
+      throw new Error("getter exploded");
+    },
+  };
+  assertThrows(() => serialize(badObj), Error, "getter exploded");
+  assertEquals(deserialize(serialize({ ok: true })), { ok: true });
+
+  // Large payload (> 64 KiB) triggers shrink of sharedSerializer without breaking subsequent calls
+  const big = new Uint8Array(100 * 1024).fill(0x3c);
+  assertEquals(deserialize(serialize(big)), big);
+  const tiny = serialize("ok");
+  assertEquals(tiny.byteLength, 3);
+  assertEquals(tiny.buffer.byteLength, 3);
+  assertEquals(deserialize(tiny), "ok");
+
+  // Re-entrant deserialize() inside an extensionHandler
+  const innerBytes = serialize({ nested: [1, 2, 3] });
+  const s = new Serializer();
+  s.addExt(10, innerBytes);
+  const outerDecoded = deserialize(s.getCopy(), (type, data) => {
+    assertEquals(type, 10);
+    return deserialize(data.getUint8Array(data.remainingSize));
+  });
+  assertEquals(outerDecoded, { nested: [1, 2, 3] });
+});
+
+test("msgpack: deep non-cyclic DAG and deep cyclic structures (> 16 depth)", () => {
+  // Build a 24-level deep tree with a shared non-cyclic leaf object
+  const sharedLeaf = { leaf: 42 };
+  let deep: Record<string, unknown> = { a: sharedLeaf, b: sharedLeaf };
+  for (let i = 0; i < 24; i++) {
+    deep = { level: i, child: deep };
+  }
+  const roundTripped = deserialize(serialize(deep));
+  assertEquals(roundTripped, deep);
+
+  // Build a 24-level deep cyclic structure pointing back near the root
+  const root: Record<string, unknown> = { level: 0 };
+  let cur = root;
+  for (let i = 1; i < 24; i++) {
+    const next: Record<string, unknown> = { level: i };
+    cur.child = next;
+    cur = next;
+  }
+  cur.back = root;
+  assertThrows(() => serialize(root), Error, "cyclic");
+
+  // Build a 24-level deep cyclic structure pointing back past depth 16
+  let target: Record<string, unknown> = {};
+  const root2: Record<string, unknown> = { level: 0 };
+  let cur2 = root2;
+  for (let i = 1; i < 24; i++) {
+    const next: Record<string, unknown> = { level: i };
+    cur2.child = next;
+    cur2 = next;
+    if (i === 18) target = next;
+  }
+  cur2.back = target;
+  assertThrows(() => serialize(root2), Error, "cyclic");
+});
+
+test("msgpack: mapMode auto with mixed string, number, digit-string, and __proto__ keys", () => {
+  // 1. Plain strings including empty string and __proto__ stay a safe plain object
+  const protoKey = [0xa9, 0x5f, 0x5f, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x5f, 0x5f];
+  const strAndProto = new Uint8Array([
+    0x83,
+    0xa0, // ""
+    0x01,
+    ...protoKey,
+    0x81,
+    0xa1,
+    0x78,
+    0xc3, // { x: true }
+    0xa1,
+    0x61,
+    0x02,
+  ]);
+  const plainObj = deserialize(strAndProto, undefined, {
+    mapMode: "auto",
+  }) as Record<string, unknown>;
+  assert(!(plainObj instanceof Map));
+  assertEquals(plainObj[""], 1);
+  assertEquals(plainObj.a, 2);
+  assert(Object.prototype.hasOwnProperty.call(plainObj, "__proto__"));
+  assertEquals(Object.getOwnPropertyDescriptor(plainObj, "__proto__")?.value, {
+    x: true,
+  });
+  assertEquals(({} as Record<string, unknown>).x, undefined);
+
+  // 2. __proto__ followed by non-string key falls back to Map safely
+  const protoThenBool = new Uint8Array([
+    0x82,
+    ...protoKey,
+    0x07,
+    0xc3, // true
+    0x08,
+  ]);
+  const protoMap = deserialize(protoThenBool, undefined, { mapMode: "auto" });
+  assert(protoMap instanceof Map);
+  assertEquals(
+    [...protoMap.entries()],
+    [
+      ["__proto__", 7],
+      [true, 8],
+    ],
+  );
+
+  // 3. Mixed non-digit string, digit-string, number, and non-string preserves types and order
+  const complexBytes = serialize(
+    new Map<unknown, unknown>([
+      ["b", 1],
+      ["1", "str-one"],
+      [1, "num-one"],
+      ["a", 4],
+      [undefined, "nil"],
+    ]),
+  );
+  const complexMap = deserialize(complexBytes, undefined, { mapMode: "auto" });
+  assert(complexMap instanceof Map);
+  assertEquals(
+    [...complexMap.entries()],
+    [
+      ["b", 1],
+      ["1", "str-one"],
+      [1, "num-one"],
+      ["a", 4],
+      [undefined, "nil"],
+    ],
+  );
+
+  // 4. Duplicate string key across prefix and tail before Map fallback matches new Map(entries)
+  const dupMixedBytes = new Uint8Array([
+    0x84,
+    0xa1,
+    0x61, // "a"
+    0x01,
+    0x00, // 0
+    0xa4,
+    0x7a,
+    0x65,
+    0x72,
+    0x6f, // "zero"
+    0xa1,
+    0x61, // "a"
+    0x02,
+    0xc3, // true
+    0x03,
+  ]);
+  const dupMixedMap = deserialize(dupMixedBytes, undefined, {
+    mapMode: "auto",
+  });
+  assert(dupMixedMap instanceof Map);
+  assertEquals(
+    [...dupMixedMap.entries()],
+    [
+      ["a", 2],
+      [0, "zero"],
+      [true, 3],
+    ],
+  );
+
+  // 5. Mixed string, number, and __proto__ keys (no non-string/number) decode to safe plain object
+  const numAndProto = new Uint8Array([
+    0x83,
+    0x01,
+    0xa3,
+    0x6f,
+    0x6e,
+    0x65, // 1: "one"
+    ...protoKey,
+    0x2a, // "__proto__": 42
+    0xa1,
+    0x6b,
+    0x09, // "k": 9
+  ]);
+  const numProtoObj = deserialize(numAndProto, undefined, {
+    mapMode: "auto",
+  }) as Record<string | number, unknown>;
+  assert(!(numProtoObj instanceof Map));
+  assertEquals(numProtoObj[1], "one");
+  assertEquals(numProtoObj.k, 9);
+  assert(Object.prototype.hasOwnProperty.call(numProtoObj, "__proto__"));
+  assertEquals(
+    Object.getOwnPropertyDescriptor(numProtoObj, "__proto__")?.value,
+    42,
+  );
+});
+
+test("msgpack: SharedArrayBuffer-backed Uint8Array decodes ASCII and UTF-8 strings", () => {
+  const encoded = serialize({ ascii: "hello", utf8: "Büro 🌡️" });
+  const sab = new SharedArrayBuffer(encoded.byteLength);
+  const view = new Uint8Array(sab);
+  view.set(encoded);
+  assertEquals(deserialize(view), { ascii: "hello", utf8: "Büro 🌡️" });
+});
+
+test("msgpack: Serializer snapshots self-aliased views before buffer transfer growth", () => {
+  // addBinary with self-view triggering resize
+  const sBin = new Serializer({ bufferSize: 8 });
+  sBin.addBinary(new Uint8Array([1, 2, 3, 4])); // 6 bytes
+  const firstBin = sBin.getCopy();
+  sBin.addBinary(sBin.getBufferView()); // grows past 8 bytes via transfer()
+  const binReader = new DataReader(sBin.getCopy());
+  assertEquals(deserialize(binReader), new Uint8Array([1, 2, 3, 4]));
+  assertEquals(deserialize(binReader), firstBin);
+  assertEquals(binReader.hasMoreData, false);
+
+  // addExt with self-view triggering resize
+  const sExt = new Serializer({ bufferSize: 8 });
+  sExt.addBinary(new Uint8Array([9, 8, 7, 6])); // 6 bytes
+  const firstExt = sExt.getCopy();
+  sExt.addExt(5, sExt.getBufferView()); // grows past 8 bytes via transfer()
+  const extReader = new DataReader(sExt.getCopy());
+  assertEquals(deserialize(extReader), new Uint8Array([9, 8, 7, 6]));
+  assertEquals(
+    deserialize(extReader, (type, data) => ({
+      type,
+      bytes: data.getUint8Array(data.remainingSize),
+    })),
+    { type: 5, bytes: firstExt },
+  );
+  assertEquals(extReader.hasMoreData, false);
+
+  // add() with self-view Uint8Array and non-Uint8Array TypedArray triggering resize
+  const sAdd = new Serializer({ bufferSize: 8 });
+  sAdd.add(new Uint8Array([10, 20, 30, 40])); // 6 bytes
+  const firstAdd = sAdd.getCopy();
+  sAdd.add(sAdd.getBufferView());
+  const addReader = new DataReader(sAdd.getCopy());
+  assertEquals(deserialize(addReader), new Uint8Array([10, 20, 30, 40]));
+  assertEquals(deserialize(addReader), firstAdd);
+  assertEquals(addReader.hasMoreData, false);
+
+  const sTyped = new Serializer({ bufferSize: 8 });
+  sTyped.add(new Uint8Array([1, 0, 2, 0])); // 6 bytes
+  const selfInt16 = new Int16Array(sTyped.getBufferView().buffer, 0, 3);
+  const expectedInts = Array.from(selfInt16);
+  sTyped.add(selfInt16); // grows past 8 bytes via transfer() while iterating
+  const typedReader = new DataReader(sTyped.getCopy());
+  assertEquals(deserialize(typedReader), new Uint8Array([1, 0, 2, 0]));
+  assertEquals(deserialize(typedReader), expectedInts);
+  assertEquals(typedReader.hasMoreData, false);
 });

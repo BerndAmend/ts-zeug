@@ -8,7 +8,6 @@
  */
 import {
   DataReader,
-  DataWriter,
   IncompleteDataError,
   intoUint8Array,
 } from "../helper/mod.ts";
@@ -62,8 +61,6 @@ const Formats = {
   negative_fixint_start: 0xe0,
 } as const;
 
-const MAX_HEADER_LENGTH = 1 + 4;
-
 const Extensions = {
   TimeStamp: -1,
 } as const;
@@ -75,6 +72,14 @@ const MAX_UINT64 = 2n ** 64n - 1n;
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
+const DEFAULT_SERIALIZER_BUFFER_SIZE = 2048;
+const MAX_REUSABLE_SERIALIZER_BUFFER_SIZE = 64 * 1024;
+// Linear cycle scan beats Set hashing for shallow object trees.
+const CYCLE_STACK_MAX_LINEAR = 16;
+// Safety cap for exact pre-allocation when maxMessageSize is 0 (unlimited).
+const MAX_UNBOUNDED_PREALLOC = 64 * 1024 * 1024;
+
+const EMPTY_UINT8 = /* @__PURE__ */ new Uint8Array(0);
 const textEncoder = /* @__PURE__ */ new TextEncoder();
 
 /** Default maximum container nesting accepted by {@link deserialize}. */
@@ -172,10 +177,15 @@ export class Serializer {
     bufferSize?: number;
     automaticallyExtendBuffer?: boolean;
   }) {
-    this.#writer = new DataWriter({
-      bufferSize: options?.bufferSize ?? 2048,
-      automaticallyExtendBuffer: options?.automaticallyExtendBuffer ?? true,
-    });
+    const bufferSize = options?.bufferSize ?? DEFAULT_SERIALIZER_BUFFER_SIZE;
+    if (!Number.isInteger(bufferSize) || bufferSize < 0) {
+      throw new RangeError(
+        `bufferSize (${bufferSize}) must be a non-negative integer`,
+      );
+    }
+    this.#bytes = new Uint8Array(new ArrayBuffer(bufferSize));
+    this.#automaticallyExtendBuffer =
+      options?.automaticallyExtendBuffer ?? true;
   }
 
   /**
@@ -187,7 +197,7 @@ export class Serializer {
    * @returns A Uint8Array view of the written data
    */
   getBufferView(): Uint8Array {
-    return this.#writer.getBufferView();
+    return this.#bytes.subarray(0, this.#pos);
   }
 
   /**
@@ -195,19 +205,51 @@ export class Serializer {
    * @returns A new Uint8Array containing the written data
    */
   getCopy(): Uint8Array {
-    return this.#writer.getCopy();
+    return this.#bytes.slice(0, this.#pos);
   }
 
   /**
    * Resets the serializer to write from the beginning of the buffer.
    */
   reset() {
-    this.#writer.reset();
+    this.#pos = 0;
+    this.#stack.length = 0;
+    this.#seen = undefined;
+  }
+
+  #ensure(appendLength: number): void {
+    const requiredSize = this.#pos + appendLength;
+    if (this.#bytes.byteLength >= requiredSize) {
+      return;
+    }
+    if (!this.#automaticallyExtendBuffer) {
+      throw new RangeError(
+        `Buffer overflow: required ${requiredSize} bytes, capacity is ${this.#bytes.byteLength}`,
+      );
+    }
+    const newSize = Math.max(this.#bytes.byteLength * 2, requiredSize);
+    const oldBuffer = this.#bytes.buffer;
+    if (typeof (oldBuffer as { transfer?: unknown }).transfer === "function") {
+      this.#bytes = new Uint8Array(oldBuffer.transfer(newSize));
+    } else {
+      const oldBytes = this.#bytes;
+      const next = new Uint8Array(new ArrayBuffer(newSize));
+      if (this.#pos > 0) {
+        next.set(oldBytes.subarray(0, this.#pos));
+      }
+      this.#bytes = next;
+    }
+    this.#view = undefined;
+  }
+
+  #getView(): DataView {
+    return (this.#view ??= new DataView(this.#bytes.buffer));
   }
 
   /** Adds a nil (null/undefined) value to the buffer. */
   addNil() {
-    this.#writer.addUint8(Formats.nil);
+    this.#ensure(1);
+    this.#bytes[this.#pos++] = Formats.nil;
   }
 
   /**
@@ -215,7 +257,10 @@ export class Serializer {
    * @param value - The boolean to serialize
    */
   addBoolean(value: boolean) {
-    this.#writer.addUint8(value ? Formats.boolean_true : Formats.boolean_false);
+    this.#ensure(1);
+    this.#bytes[this.#pos++] = value
+      ? Formats.boolean_true
+      : Formats.boolean_false;
   }
 
   /**
@@ -235,34 +280,94 @@ export class Serializer {
   #addSafeInt(num: number) {
     if (num >= 0) {
       if (num <= NumericLimits.positive_fixint_max) {
-        this.#writer.addUint8(num); // Formats.positive_fixint
+        this.#ensure(1);
+        this.#bytes[this.#pos++] = num; // Formats.positive_fixint
       } else if (num <= NumericLimits.uint_8_max) {
-        this.#writer.addUint8(Formats.uint_8);
-        this.#writer.addUint8(num);
+        this.#ensure(2);
+        const p = this.#pos;
+        const b = this.#bytes;
+        b[p] = Formats.uint_8;
+        b[p + 1] = num;
+        this.#pos = p + 2;
       } else if (num <= NumericLimits.uint_16_max) {
-        this.#writer.addUint8(Formats.uint_16);
-        this.#writer.addUint16(num);
+        this.#ensure(3);
+        const p = this.#pos;
+        const b = this.#bytes;
+        b[p] = Formats.uint_16;
+        b[p + 1] = num >>> 8;
+        b[p + 2] = num;
+        this.#pos = p + 3;
       } else if (num <= NumericLimits.uint_32_max) {
-        this.#writer.addUint8(Formats.uint_32);
-        this.#writer.addUint32(num);
+        this.#ensure(5);
+        const p = this.#pos;
+        const b = this.#bytes;
+        b[p] = Formats.uint_32;
+        b[p + 1] = num >>> 24;
+        b[p + 2] = num >>> 16;
+        b[p + 3] = num >>> 8;
+        b[p + 4] = num;
+        this.#pos = p + 5;
       } else {
-        this.#writer.addUint8(Formats.uint_64);
-        this.#writer.addUint64(num);
+        this.#ensure(9);
+        const p = this.#pos;
+        const b = this.#bytes;
+        const high = Math.floor(num / 0x1_0000_0000);
+        const low = num >>> 0;
+        b[p] = Formats.uint_64;
+        b[p + 1] = high >>> 24;
+        b[p + 2] = high >>> 16;
+        b[p + 3] = high >>> 8;
+        b[p + 4] = high;
+        b[p + 5] = low >>> 24;
+        b[p + 6] = low >>> 16;
+        b[p + 7] = low >>> 8;
+        b[p + 8] = low;
+        this.#pos = p + 9;
       }
     } else if (num >= NumericLimits.negative_fixint_min) {
-      this.#writer.addUint8(num & 0xff);
+      this.#ensure(1);
+      this.#bytes[this.#pos++] = num & 0xff;
     } else if (num >= NumericLimits.int_8_min) {
-      this.#writer.addUint8(Formats.int_8);
-      this.#writer.addInt8(num);
+      this.#ensure(2);
+      const p = this.#pos;
+      const b = this.#bytes;
+      b[p] = Formats.int_8;
+      b[p + 1] = num;
+      this.#pos = p + 2;
     } else if (num >= NumericLimits.int_16_min) {
-      this.#writer.addUint8(Formats.int_16);
-      this.#writer.addInt16(num);
+      this.#ensure(3);
+      const p = this.#pos;
+      const b = this.#bytes;
+      b[p] = Formats.int_16;
+      b[p + 1] = num >> 8;
+      b[p + 2] = num;
+      this.#pos = p + 3;
     } else if (num >= NumericLimits.int_32_min) {
-      this.#writer.addUint8(Formats.int_32);
-      this.#writer.addInt32(num);
+      this.#ensure(5);
+      const p = this.#pos;
+      const b = this.#bytes;
+      b[p] = Formats.int_32;
+      b[p + 1] = num >> 24;
+      b[p + 2] = num >> 16;
+      b[p + 3] = num >> 8;
+      b[p + 4] = num;
+      this.#pos = p + 5;
     } else {
-      this.#writer.addUint8(Formats.int_64);
-      this.#writer.addInt64(num);
+      this.#ensure(9);
+      const p = this.#pos;
+      const b = this.#bytes;
+      const high = Math.floor(num / 0x1_0000_0000);
+      const low = num >>> 0;
+      b[p] = Formats.int_64;
+      b[p + 1] = high >> 24;
+      b[p + 2] = high >> 16;
+      b[p + 3] = high >> 8;
+      b[p + 4] = high;
+      b[p + 5] = low >>> 24;
+      b[p + 6] = low >>> 16;
+      b[p + 7] = low >>> 8;
+      b[p + 8] = low;
+      this.#pos = p + 9;
     }
   }
 
@@ -280,11 +385,17 @@ export class Serializer {
     if (num >= MIN_SAFE_BIGINT && num <= MAX_SAFE_BIGINT) {
       this.#addSafeInt(Number(num));
     } else if (num >= 0n) {
-      this.#writer.addUint8(Formats.uint_64);
-      this.#writer.addBigUint64(num);
+      this.#ensure(9);
+      const p = this.#pos;
+      this.#bytes[p] = Formats.uint_64;
+      this.#getView().setBigUint64(p + 1, num);
+      this.#pos = p + 9;
     } else {
-      this.#writer.addUint8(Formats.int_64);
-      this.#writer.addBigInt64(num);
+      this.#ensure(9);
+      const p = this.#pos;
+      this.#bytes[p] = Formats.int_64;
+      this.#getView().setBigInt64(p + 1, num);
+      this.#pos = p + 9;
     }
   }
 
@@ -298,8 +409,11 @@ export class Serializer {
       this.#addSafeInt(num);
       return;
     }
-    this.#writer.addUint8(Formats.float_32);
-    this.#writer.addFloat32(num);
+    this.#ensure(5);
+    const p = this.#pos;
+    this.#bytes[p] = Formats.float_32;
+    this.#getView().setFloat32(p + 1, num);
+    this.#pos = p + 5;
   }
 
   /**
@@ -312,8 +426,11 @@ export class Serializer {
       this.#addSafeInt(num);
       return;
     }
-    this.#writer.addUint8(Formats.float_64);
-    this.#writer.addFloat64(num);
+    this.#ensure(9);
+    const p = this.#pos;
+    this.#bytes[p] = Formats.float_64;
+    this.#getView().setFloat64(p + 1, num);
+    this.#pos = p + 9;
   }
 
   /**
@@ -322,25 +439,112 @@ export class Serializer {
    * @throws If string length exceeds MessagePack limit (2^32 - 1 bytes)
    */
   addString(str: string) {
-    const encoded = textEncoder.encode(str);
-    const written = encoded.byteLength;
+    const len = str.length;
+    if (len === 0) {
+      this.#ensure(1);
+      this.#bytes[this.#pos++] = Formats.fixstr_start;
+      return;
+    }
+    if (len > NumericLimits.uint_32_max) {
+      throw new Error(`string length exceeds the limit of msgpack: ${len}`);
+    }
+
+    // Direct UTF-8 encoding via TextEncoder.encodeInto().
+    // Every UTF-16 code unit expands to [1, 3] UTF-8 bytes (surrogate pairs are
+    // 2 units -> 4 bytes), so `len <= written <= len * 3`.
+    const maxBytes = len * 3;
+    const initialHeaderLen =
+      len < 32
+        ? 1
+        : len <= NumericLimits.uint_8_max
+          ? 2
+          : len <= NumericLimits.uint_16_max
+            ? 3
+            : 5;
+    const maxHeaderLen =
+      maxBytes < 32
+        ? 1
+        : maxBytes <= NumericLimits.uint_8_max
+          ? 2
+          : maxBytes <= NumericLimits.uint_16_max
+            ? 3
+            : 5;
+
+    const startPos = this.#pos;
+    // Fixed-size buffers may be large enough for the actual UTF-8 output even
+    // when smaller than the 3x worst case; fall back to exact sizing only then.
+    if (
+      !this.#automaticallyExtendBuffer &&
+      startPos + maxHeaderLen + maxBytes > this.#bytes.byteLength
+    ) {
+      const encoded = textEncoder.encode(str);
+      const written = encoded.byteLength;
+      if (written > NumericLimits.uint_32_max) {
+        throw new Error(
+          `string length exceeds the limit of msgpack: ${written}`,
+        );
+      }
+      const headerLen =
+        written < 32
+          ? 1
+          : written <= NumericLimits.uint_8_max
+            ? 2
+            : written <= NumericLimits.uint_16_max
+              ? 3
+              : 5;
+      this.#ensure(headerLen + written);
+      this.#writeStringHeader(startPos, written);
+      this.#bytes.set(encoded, startPos + headerLen);
+      this.#pos = startPos + headerLen + written;
+      return;
+    }
+
+    this.#ensure(maxHeaderLen + maxBytes);
+    const bytes = this.#bytes;
+    const dataStart = startPos + initialHeaderLen;
+    const { written } = textEncoder.encodeInto(str, bytes.subarray(dataStart));
     if (written > NumericLimits.uint_32_max) {
       throw new Error(`string length exceeds the limit of msgpack: ${written}`);
     }
-    this.#writer.ensureBufferSize(written + MAX_HEADER_LENGTH);
-    if (written < 32) {
-      this.#writer.addUint8(Formats.fixstr_start | written);
-    } else if (written <= NumericLimits.uint_8_max) {
-      this.#writer.addUint8(Formats.str_8);
-      this.#writer.addUint8(written);
-    } else if (written <= NumericLimits.uint_16_max) {
-      this.#writer.addUint8(Formats.str_16);
-      this.#writer.addUint16(written);
-    } else {
-      this.#writer.addUint8(Formats.str_32);
-      this.#writer.addUint32(written);
+
+    const actualHeaderLen =
+      written < 32
+        ? 1
+        : written <= NumericLimits.uint_8_max
+          ? 2
+          : written <= NumericLimits.uint_16_max
+            ? 3
+            : 5;
+
+    if (actualHeaderLen !== initialHeaderLen) {
+      bytes.copyWithin(
+        startPos + actualHeaderLen,
+        dataStart,
+        dataStart + written,
+      );
     }
-    this.#writer.addArray(encoded);
+    this.#writeStringHeader(startPos, written);
+    this.#pos = startPos + actualHeaderLen + written;
+  }
+
+  #writeStringHeader(pos: number, byteLength: number): void {
+    const b = this.#bytes;
+    if (byteLength < 32) {
+      b[pos] = Formats.fixstr_start | byteLength;
+    } else if (byteLength <= NumericLimits.uint_8_max) {
+      b[pos] = Formats.str_8;
+      b[pos + 1] = byteLength;
+    } else if (byteLength <= NumericLimits.uint_16_max) {
+      b[pos] = Formats.str_16;
+      b[pos + 1] = byteLength >>> 8;
+      b[pos + 2] = byteLength;
+    } else {
+      b[pos] = Formats.str_32;
+      b[pos + 1] = byteLength >>> 24;
+      b[pos + 2] = byteLength >>> 16;
+      b[pos + 3] = byteLength >>> 8;
+      b[pos + 4] = byteLength;
+    }
   }
 
   /**
@@ -349,24 +553,43 @@ export class Serializer {
    * @throws If data length exceeds MessagePack limit (2^32 - 1 bytes)
    */
   addBinary(array: ArrayBufferView | ArrayBuffer | SharedArrayBuffer) {
-    const data = intoUint8Array(array);
-    if (data.byteLength > NumericLimits.uint_32_max) {
-      throw new Error(
-        `binary length exceeds the limit of msgpack: ${data.byteLength}`,
-      );
+    let data = intoUint8Array(array);
+    const len = data.byteLength;
+    if (len > NumericLimits.uint_32_max) {
+      throw new Error(`binary length exceeds the limit of msgpack: ${len}`);
     }
-    this.#writer.ensureBufferSize(data.byteLength + MAX_HEADER_LENGTH);
-    if (data.byteLength <= NumericLimits.uint_8_max) {
-      this.#writer.addUint8(Formats.bin_8);
-      this.#writer.addUint8(data.byteLength);
-    } else if (data.byteLength <= NumericLimits.uint_16_max) {
-      this.#writer.addUint8(Formats.bin_16);
-      this.#writer.addUint16(data.byteLength);
+    // Snapshot if `data` aliases our backing buffer so header writes or
+    // ArrayBuffer.prototype.transfer() growth cannot overwrite or detach it.
+    if (data.buffer === this.#bytes.buffer) {
+      data = data.slice();
+    }
+    const p = this.#pos;
+    if (len <= NumericLimits.uint_8_max) {
+      this.#ensure(2 + len);
+      const b = this.#bytes;
+      b[p] = Formats.bin_8;
+      b[p + 1] = len;
+      b.set(data, p + 2);
+      this.#pos = p + 2 + len;
+    } else if (len <= NumericLimits.uint_16_max) {
+      this.#ensure(3 + len);
+      const b = this.#bytes;
+      b[p] = Formats.bin_16;
+      b[p + 1] = len >>> 8;
+      b[p + 2] = len;
+      b.set(data, p + 3);
+      this.#pos = p + 3 + len;
     } else {
-      this.#writer.addUint8(Formats.bin_32);
-      this.#writer.addUint32(data.byteLength);
+      this.#ensure(5 + len);
+      const b = this.#bytes;
+      b[p] = Formats.bin_32;
+      b[p + 1] = len >>> 24;
+      b[p + 2] = len >>> 16;
+      b[p + 3] = len >>> 8;
+      b[p + 4] = len;
+      b.set(data, p + 5);
+      this.#pos = p + 5 + len;
     }
-    this.#writer.addArray(data);
   }
 
   /**
@@ -412,13 +635,26 @@ export class Serializer {
       throw new Error(`Invalid ${kind} length: ${length}`);
     }
     if (length < 16) {
-      this.#writer.addUint8(fixStart | length);
+      this.#ensure(1);
+      this.#bytes[this.#pos++] = fixStart | length;
     } else if (length <= NumericLimits.uint_16_max) {
-      this.#writer.addUint8(format16);
-      this.#writer.addUint16(length);
+      this.#ensure(3);
+      const p = this.#pos;
+      const b = this.#bytes;
+      b[p] = format16;
+      b[p + 1] = length >>> 8;
+      b[p + 2] = length;
+      this.#pos = p + 3;
     } else {
-      this.#writer.addUint8(format32);
-      this.#writer.addUint32(length);
+      this.#ensure(5);
+      const p = this.#pos;
+      const b = this.#bytes;
+      b[p] = format32;
+      b[p + 1] = length >>> 24;
+      b[p + 2] = length >>> 16;
+      b[p + 3] = length >>> 8;
+      b[p + 4] = length;
+      this.#pos = p + 5;
     }
   }
 
@@ -439,43 +675,67 @@ export class Serializer {
       throw new Error("typeAsInt8 is out of range (-128<=x<=127)");
     }
 
-    const data = intoUint8Array(array);
-    if (data.byteLength > NumericLimits.uint_32_max) {
+    let data = intoUint8Array(array);
+    const len = data.byteLength;
+    if (len > NumericLimits.uint_32_max) {
       throw new Error(
-        `extension data length exceeds the limit of msgpack: ${data.byteLength}`,
+        `extension data length exceeds the limit of msgpack: ${len}`,
       );
     }
-    this.#writer.ensureBufferSize(data.byteLength + MAX_HEADER_LENGTH + 1);
-    switch (data.byteLength) {
+    // Snapshot if `data` aliases our backing buffer so header writes or
+    // ArrayBuffer.prototype.transfer() growth cannot overwrite or detach it.
+    if (data.buffer === this.#bytes.buffer) {
+      data = data.slice();
+    }
+
+    let p = this.#pos;
+    switch (len) {
       case 1:
-        this.#writer.addUint8(Formats.fixext_1);
+        this.#ensure(3);
+        this.#bytes[p++] = Formats.fixext_1;
         break;
       case 2:
-        this.#writer.addUint8(Formats.fixext_2);
+        this.#ensure(4);
+        this.#bytes[p++] = Formats.fixext_2;
         break;
       case 4:
-        this.#writer.addUint8(Formats.fixext_4);
+        this.#ensure(6);
+        this.#bytes[p++] = Formats.fixext_4;
         break;
       case 8:
-        this.#writer.addUint8(Formats.fixext_8);
+        this.#ensure(10);
+        this.#bytes[p++] = Formats.fixext_8;
         break;
       case 16:
-        this.#writer.addUint8(Formats.fixext_16);
+        this.#ensure(18);
+        this.#bytes[p++] = Formats.fixext_16;
         break;
       default:
-        if (data.byteLength <= NumericLimits.uint_8_max) {
-          this.#writer.addUint8(Formats.ext_8);
-          this.#writer.addUint8(data.byteLength);
-        } else if (data.byteLength <= NumericLimits.uint_16_max) {
-          this.#writer.addUint8(Formats.ext_16);
-          this.#writer.addUint16(data.byteLength);
+        if (len <= NumericLimits.uint_8_max) {
+          this.#ensure(3 + len);
+          const b = this.#bytes;
+          b[p++] = Formats.ext_8;
+          b[p++] = len;
+        } else if (len <= NumericLimits.uint_16_max) {
+          this.#ensure(4 + len);
+          const b = this.#bytes;
+          b[p++] = Formats.ext_16;
+          b[p++] = len >>> 8;
+          b[p++] = len;
         } else {
-          this.#writer.addUint8(Formats.ext_32);
-          this.#writer.addUint32(data.byteLength);
+          this.#ensure(6 + len);
+          const b = this.#bytes;
+          b[p++] = Formats.ext_32;
+          b[p++] = len >>> 24;
+          b[p++] = len >>> 16;
+          b[p++] = len >>> 8;
+          b[p++] = len;
         }
     }
-    this.#writer.addInt8(typeAsInt8);
-    this.#writer.addArray(data);
+    const b = this.#bytes;
+    b[p++] = typeAsInt8 & 0xff;
+    b.set(data, p);
+    this.#pos = p + len;
   }
 
   /**
@@ -493,29 +753,60 @@ export class Serializer {
     const sec = (msec - rem) / 1000;
     const nsec = rem * 1e6;
 
-    this.#writer.ensureBufferSize(15);
+    const p = this.#pos;
     if (sec >= 0 && sec <= TIMESTAMP64_MAX_SEC) {
       if (nsec === 0 && sec <= NumericLimits.uint_32_max) {
         // timestamp 32 (fixext 4)
-        this.#writer.addUint8(Formats.fixext_4);
-        this.#writer.addInt8(Extensions.TimeStamp);
-        this.#writer.addUint32(sec);
+        this.#ensure(6);
+        const b = this.#bytes;
+        b[p] = Formats.fixext_4;
+        b[p + 1] = Extensions.TimeStamp & 0xff;
+        b[p + 2] = sec >>> 24;
+        b[p + 3] = sec >>> 16;
+        b[p + 4] = sec >>> 8;
+        b[p + 5] = sec;
+        this.#pos = p + 6;
       } else {
         // timestamp 64 (fixext 8)
+        this.#ensure(10);
+        const b = this.#bytes;
         const secHigh = Math.floor(sec / 0x100000000);
-        const secLow = sec >>> 0;
-        this.#writer.addUint8(Formats.fixext_8);
-        this.#writer.addInt8(Extensions.TimeStamp);
-        this.#writer.addUint32(((nsec << 2) | (secHigh & 0x3)) >>> 0);
-        this.#writer.addUint32(secLow);
+        const hi = ((nsec << 2) | (secHigh & 0x3)) >>> 0;
+        const lo = sec >>> 0;
+        b[p] = Formats.fixext_8;
+        b[p + 1] = Extensions.TimeStamp & 0xff;
+        b[p + 2] = hi >>> 24;
+        b[p + 3] = hi >>> 16;
+        b[p + 4] = hi >>> 8;
+        b[p + 5] = hi;
+        b[p + 6] = lo >>> 24;
+        b[p + 7] = lo >>> 16;
+        b[p + 8] = lo >>> 8;
+        b[p + 9] = lo;
+        this.#pos = p + 10;
       }
     } else {
       // timestamp 96 (ext 8, length 12)
-      this.#writer.addUint8(Formats.ext_8);
-      this.#writer.addUint8(12);
-      this.#writer.addInt8(Extensions.TimeStamp);
-      this.#writer.addUint32(nsec);
-      this.#writer.addInt64(sec);
+      this.#ensure(15);
+      const b = this.#bytes;
+      const secHigh = Math.floor(sec / 0x1_0000_0000);
+      const secLow = sec >>> 0;
+      b[p] = Formats.ext_8;
+      b[p + 1] = 12;
+      b[p + 2] = Extensions.TimeStamp & 0xff;
+      b[p + 3] = nsec >>> 24;
+      b[p + 4] = nsec >>> 16;
+      b[p + 5] = nsec >>> 8;
+      b[p + 6] = nsec;
+      b[p + 7] = secHigh >> 24;
+      b[p + 8] = secHigh >> 16;
+      b[p + 9] = secHigh >> 8;
+      b[p + 10] = secHigh;
+      b[p + 11] = secLow >>> 24;
+      b[p + 12] = secLow >>> 16;
+      b[p + 13] = secLow >>> 8;
+      b[p + 14] = secLow;
+      this.#pos = p + 15;
     }
   }
 
@@ -529,11 +820,11 @@ export class Serializer {
    * @throws For symbols, functions, and non-plain built-in objects which cannot be serialized
    */
   add(arg: unknown, options?: SerializeOptions): void {
-    const startPos = this.#writer.pos;
+    const startPos = this.#pos;
     try {
       this.#add(arg, options);
     } catch (e) {
-      this.#writer.pos = startPos;
+      this.#pos = startPos;
       throw e;
     }
   }
@@ -550,11 +841,17 @@ export class Serializer {
           options?.serializeNumbersAsFloats &&
           !Number.isInteger(arg)
         ) {
-          this.#writer.addUint8(Formats.float_32);
-          this.#writer.addFloat32(arg);
+          this.#ensure(5);
+          const p = this.#pos;
+          this.#bytes[p] = Formats.float_32;
+          this.#getView().setFloat32(p + 1, arg);
+          this.#pos = p + 5;
         } else {
-          this.#writer.addUint8(Formats.float_64);
-          this.#writer.addFloat64(arg);
+          this.#ensure(9);
+          const p = this.#pos;
+          this.#bytes[p] = Formats.float_64;
+          this.#getView().setFloat64(p + 1, arg);
+          this.#pos = p + 9;
         }
         return;
       case "bigint":
@@ -598,8 +895,10 @@ export class Serializer {
               | Float64Array
               | BigInt64Array
               | BigUint64Array;
+            const items: Iterable<number | bigint> =
+              typed.buffer === this.#bytes.buffer ? [...typed] : typed;
             this.addArrayHeader(typed.length);
-            for (const o of typed) {
+            for (const o of items) {
               this.#add(o, options);
             }
             return;
@@ -627,11 +926,28 @@ export class Serializer {
             }
           }
         }
-        const seen = (this.#seen ??= new Set<object>());
-        if (seen.has(arg)) {
-          throw new Error("Cannot serialize a cyclic structure");
+
+        const stack = this.#stack;
+        const depth = stack.length;
+        let seen = this.#seen;
+        if (seen === undefined && depth < CYCLE_STACK_MAX_LINEAR) {
+          for (let i = 0; i < depth; i++) {
+            if (stack[i] === arg) {
+              throw new Error("Cannot serialize a cyclic structure");
+            }
+          }
+        } else {
+          if (seen === undefined) {
+            seen = new Set<object>(stack);
+            this.#seen = seen;
+          }
+          if (seen.has(arg)) {
+            throw new Error("Cannot serialize a cyclic structure");
+          }
+          seen.add(arg);
         }
-        seen.add(arg);
+        stack.push(arg);
+
         try {
           if (!isPlainObject) {
             if (Array.isArray(arg)) {
@@ -665,7 +981,13 @@ export class Serializer {
             this.#add(record[key], options);
           }
         } finally {
-          seen.delete(arg);
+          stack.pop();
+          if (this.#seen !== undefined) {
+            this.#seen.delete(arg);
+            if (stack.length === 0) {
+              this.#seen = undefined;
+            }
+          }
         }
         return;
       }
@@ -674,14 +996,21 @@ export class Serializer {
     }
   }
 
-  #writer: DataWriter;
-  #seen?: Set<object>;
+  #bytes: Uint8Array<ArrayBuffer>;
+  #view: DataView | undefined;
+  #pos = 0;
+  readonly #automaticallyExtendBuffer: boolean;
+  readonly #stack: object[] = [];
+  #seen: Set<object> | undefined;
 }
+
+let sharedSerializer: Serializer | undefined;
+let sharedSerializerInUse = false;
 
 /**
  * Serializes a JavaScript value to MessagePack format.
- * Convenience function that creates a Serializer internally and returns an
- * exact-sized copy.
+ * Convenience function that uses a reusable Serializer internally and returns
+ * an exact-sized copy.
  *
  * BigInts within the safe integer range are encoded as integers and therefore
  * decode back as `number`, not `bigint`.
@@ -697,9 +1026,32 @@ export function serialize(
   arg: unknown,
   options?: SerializeOptions,
 ): Uint8Array {
-  const s = new Serializer();
-  s.add(arg, options);
-  return s.getCopy();
+  if (sharedSerializerInUse) {
+    const s = new Serializer();
+    s.add(arg, options);
+    return s.getCopy();
+  }
+  const s = (sharedSerializer ??= new Serializer());
+  sharedSerializerInUse = true;
+  let shouldCheckShrink = true;
+  try {
+    s.add(arg, options);
+    const copy = s.getCopy();
+    // Power-of-2 growth from 2048 bytes cannot exceed 64 KiB for outputs <= 16 KiB
+    // (even accounting for 3x worst-case UTF-8 string reservation).
+    shouldCheckShrink =
+      copy.byteLength > MAX_REUSABLE_SERIALIZER_BUFFER_SIZE / 4;
+    return copy;
+  } finally {
+    s.reset();
+    if (
+      shouldCheckShrink &&
+      s.getBufferView().buffer.byteLength > MAX_REUSABLE_SERIALIZER_BUFFER_SIZE
+    ) {
+      sharedSerializer = undefined;
+    }
+    sharedSerializerInUse = false;
+  }
 }
 
 function validateNonNegativeInteger(name: string, value: number): void {
@@ -713,50 +1065,6 @@ function validateTimestampNsec(nsec: number): void {
     throw new Error(
       `Invalid MessagePack timestamp nanoseconds: ${nsec} (must be <= 999999999)`,
     );
-  }
-}
-
-/**
- * https://github.com/msgpack/msgpack/blob/master/spec.md#timestamp-extension-type
- */
-function deserializeTimestampExtension(
-  reader: DataReader,
-  extensionHandler?: (type: number, data: DataReader) => unknown,
-): unknown {
-  const startPos = reader.pos;
-  switch (reader.remainingSize) {
-    case 4: {
-      const sec = reader.getUint32();
-      return new Date(sec * 1e3);
-    }
-    case 8: {
-      const nsec30AndSecHigh2 = reader.getUint32();
-      const secLow32 = reader.getUint32();
-      const sec = (nsec30AndSecHigh2 & 0x3) * 0x100000000 + secLow32;
-      const nsec = nsec30AndSecHigh2 >>> 2;
-      validateTimestampNsec(nsec);
-      return new Date(sec * 1e3 + Math.trunc(nsec / 1e6));
-    }
-    case 12: {
-      const nsec = reader.getUint32();
-      const sec = reader.getBigInt64();
-      validateTimestampNsec(nsec);
-      const ms = sec * 1000n + BigInt(Math.trunc(nsec / 1e6));
-      if (ms < -MAX_DATE_MS || ms > MAX_DATE_MS) {
-        if (extensionHandler !== undefined) {
-          reader.pos = startPos;
-          return extensionHandler(Extensions.TimeStamp, reader);
-        }
-        throw new RangeError(
-          `MessagePack timestamp (${sec}s, ${nsec}ns) is outside the JavaScript Date range`,
-        );
-      }
-      return new Date(Number(ms));
-    }
-    default:
-      throw new Error(
-        `Unexpected timestamp data size (expected [4, 8, 12]) got ${reader.remainingSize}`,
-      );
   }
 }
 
@@ -776,6 +1084,535 @@ function setMapObjectProperty(
     target[key] = value;
   }
 }
+
+/**
+ * Stateful MessagePack decoder operating directly on a `Uint8Array` range with
+ * a lazy `DataView`, avoiding per-call `DataReader` and closure allocations.
+ */
+class Decoder {
+  #bytes: Uint8Array = EMPTY_UINT8;
+  #view: DataView | undefined;
+  #pos = 0;
+  #end = 0;
+  #depth = 0;
+  #maxDepth = DEFAULT_MAX_DEPTH;
+  #mapMode: DeserializeMapMode = "object";
+  #extensionHandler: ((type: number, data: DataReader) => unknown) | undefined;
+
+  get pos(): number {
+    return this.#pos;
+  }
+
+  /** Releases references to input buffers and handlers. */
+  clear(): void {
+    this.#bytes = EMPTY_UINT8;
+    this.#view = undefined;
+    this.#extensionHandler = undefined;
+    this.#depth = 0;
+  }
+
+  /** Decodes a single MessagePack value from `bytes[start..end)`. */
+  decode(
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+    extensionHandler: ((type: number, data: DataReader) => unknown) | undefined,
+    maxDepth: number,
+    mapMode: DeserializeMapMode,
+  ): unknown {
+    if (this.#bytes !== bytes) {
+      this.#bytes = bytes;
+      this.#view = undefined;
+    }
+    this.#pos = start;
+    this.#end = end;
+    this.#depth = 0;
+    this.#maxDepth = maxDepth;
+    this.#mapMode = mapMode;
+    this.#extensionHandler = extensionHandler;
+    return this.#next();
+  }
+
+  #getView(): DataView {
+    return (this.#view ??= new DataView(
+      this.#bytes.buffer,
+      this.#bytes.byteOffset,
+      this.#bytes.byteLength,
+    ));
+  }
+
+  #readUint8(): number {
+    const p = this.#pos;
+    if (p >= this.#end) {
+      throw new IncompleteDataError();
+    }
+    this.#pos = p + 1;
+    return this.#bytes[p] ?? 0;
+  }
+
+  #readInt8(): number {
+    const b = this.#readUint8();
+    return b >= 0x80 ? b - 0x100 : b;
+  }
+
+  #readUint16(): number {
+    const p = this.#pos;
+    if (p + 2 > this.#end) {
+      throw new IncompleteDataError();
+    }
+    this.#pos = p + 2;
+    const b = this.#bytes;
+    return ((b[p] ?? 0) << 8) | (b[p + 1] ?? 0);
+  }
+
+  #readInt16(): number {
+    const v = this.#readUint16();
+    return v >= 0x8000 ? v - 0x10000 : v;
+  }
+
+  #readUint32(): number {
+    const p = this.#pos;
+    if (p + 4 > this.#end) {
+      throw new IncompleteDataError();
+    }
+    this.#pos = p + 4;
+    const b = this.#bytes;
+    return (
+      (((b[p] ?? 0) << 24) |
+        ((b[p + 1] ?? 0) << 16) |
+        ((b[p + 2] ?? 0) << 8) |
+        (b[p + 3] ?? 0)) >>>
+      0
+    );
+  }
+
+  #readInt32(): number {
+    const p = this.#pos;
+    if (p + 4 > this.#end) {
+      throw new IncompleteDataError();
+    }
+    this.#pos = p + 4;
+    const b = this.#bytes;
+    return (
+      ((b[p] ?? 0) << 24) |
+      ((b[p + 1] ?? 0) << 16) |
+      ((b[p + 2] ?? 0) << 8) |
+      (b[p + 3] ?? 0)
+    );
+  }
+
+  #readFloat32(): number {
+    const p = this.#pos;
+    if (p + 4 > this.#end) {
+      throw new IncompleteDataError();
+    }
+    this.#pos = p + 4;
+    return this.#getView().getFloat32(p);
+  }
+
+  #readFloat64(): number {
+    const p = this.#pos;
+    if (p + 8 > this.#end) {
+      throw new IncompleteDataError();
+    }
+    this.#pos = p + 8;
+    return this.#getView().getFloat64(p);
+  }
+
+  #readUint64(): number | bigint {
+    const p = this.#pos;
+    if (p + 8 > this.#end) {
+      throw new IncompleteDataError();
+    }
+    this.#pos = p + 8;
+    const b = this.#bytes;
+    const high =
+      (((b[p] ?? 0) << 24) |
+        ((b[p + 1] ?? 0) << 16) |
+        ((b[p + 2] ?? 0) << 8) |
+        (b[p + 3] ?? 0)) >>>
+      0;
+    if (high < 0x200_000) {
+      const low =
+        (((b[p + 4] ?? 0) << 24) |
+          ((b[p + 5] ?? 0) << 16) |
+          ((b[p + 6] ?? 0) << 8) |
+          (b[p + 7] ?? 0)) >>>
+        0;
+      return high * 0x1_0000_0000 + low;
+    }
+    return this.#getView().getBigUint64(p);
+  }
+
+  #readInt64(): number | bigint {
+    const p = this.#pos;
+    if (p + 8 > this.#end) {
+      throw new IncompleteDataError();
+    }
+    this.#pos = p + 8;
+    const b = this.#bytes;
+    const high =
+      ((b[p] ?? 0) << 24) |
+      ((b[p + 1] ?? 0) << 16) |
+      ((b[p + 2] ?? 0) << 8) |
+      (b[p + 3] ?? 0);
+    if (high > -0x200_000 && high < 0x200_000) {
+      const low =
+        (((b[p + 4] ?? 0) << 24) |
+          ((b[p + 5] ?? 0) << 16) |
+          ((b[p + 6] ?? 0) << 8) |
+          (b[p + 7] ?? 0)) >>>
+        0;
+      return high * 0x1_0000_0000 + low;
+    }
+    if (high === -0x200_000) {
+      const low =
+        (((b[p + 4] ?? 0) << 24) |
+          ((b[p + 5] ?? 0) << 16) |
+          ((b[p + 6] ?? 0) << 8) |
+          (b[p + 7] ?? 0)) >>>
+        0;
+      if (low !== 0) {
+        return high * 0x1_0000_0000 + low;
+      }
+    }
+    return this.#getView().getBigInt64(p);
+  }
+
+  #readBinary(byteLength: number): Uint8Array {
+    const start = this.#pos;
+    const end = start + byteLength;
+    if (end > this.#end) {
+      throw new IncompleteDataError(
+        `length (${byteLength}) exceeds the remaining size of the buffer (${this.#end - start})`,
+      );
+    }
+    this.#pos = end;
+    return this.#bytes.subarray(start, end);
+  }
+
+  #readString(byteLength: number): string {
+    if (byteLength === 0) return "";
+    const start = this.#pos;
+    const end = start + byteLength;
+    if (end > this.#end) {
+      throw new IncompleteDataError(
+        `length (${byteLength}) exceeds the remaining size of the buffer (${this.#end - start})`,
+      );
+    }
+    const bytes = this.#bytes;
+    const slice = bytes.subarray(start, end);
+    const input = isSharedArrayBuffer(bytes.buffer) ? slice.slice() : slice;
+    const decoded = DataReader.textDecoder.decode(input);
+    this.#pos = end;
+    return decoded;
+  }
+
+  /**
+   * https://github.com/msgpack/msgpack/blob/master/spec.md#timestamp-extension-type
+   */
+  #readTimestamp(dataStart: number, length: number): unknown {
+    const b = this.#bytes;
+    switch (length) {
+      case 4: {
+        const sec =
+          (((b[dataStart] ?? 0) << 24) |
+            ((b[dataStart + 1] ?? 0) << 16) |
+            ((b[dataStart + 2] ?? 0) << 8) |
+            (b[dataStart + 3] ?? 0)) >>>
+          0;
+        return new Date(sec * 1e3);
+      }
+      case 8: {
+        const nsec30AndSecHigh2 =
+          (((b[dataStart] ?? 0) << 24) |
+            ((b[dataStart + 1] ?? 0) << 16) |
+            ((b[dataStart + 2] ?? 0) << 8) |
+            (b[dataStart + 3] ?? 0)) >>>
+          0;
+        const secLow32 =
+          (((b[dataStart + 4] ?? 0) << 24) |
+            ((b[dataStart + 5] ?? 0) << 16) |
+            ((b[dataStart + 6] ?? 0) << 8) |
+            (b[dataStart + 7] ?? 0)) >>>
+          0;
+        const sec = (nsec30AndSecHigh2 & 0x3) * 0x100000000 + secLow32;
+        const nsec = nsec30AndSecHigh2 >>> 2;
+        validateTimestampNsec(nsec);
+        return new Date(sec * 1e3 + Math.trunc(nsec / 1e6));
+      }
+      case 12: {
+        const nsec =
+          (((b[dataStart] ?? 0) << 24) |
+            ((b[dataStart + 1] ?? 0) << 16) |
+            ((b[dataStart + 2] ?? 0) << 8) |
+            (b[dataStart + 3] ?? 0)) >>>
+          0;
+        const sec = this.#getView().getBigInt64(dataStart + 4);
+        validateTimestampNsec(nsec);
+        const ms = sec * 1000n + BigInt(Math.trunc(nsec / 1e6));
+        if (ms < -MAX_DATE_MS || ms > MAX_DATE_MS) {
+          if (this.#extensionHandler !== undefined) {
+            return this.#extensionHandler(
+              Extensions.TimeStamp,
+              new DataReader(b, dataStart, length, false),
+            );
+          }
+          throw new RangeError(
+            `MessagePack timestamp (${sec}s, ${nsec}ns) is outside the JavaScript Date range`,
+          );
+        }
+        return new Date(Number(ms));
+      }
+      default:
+        throw new Error(
+          `Unexpected timestamp data size (expected [4, 8, 12]) got ${length}`,
+        );
+    }
+  }
+
+  #handleExtension(length: number): unknown {
+    if (this.#pos + 1 + length > this.#end) {
+      throw new IncompleteDataError();
+    }
+    const typeByte = this.#bytes[this.#pos++] ?? 0;
+    const type = typeByte >= 0x80 ? typeByte - 0x100 : typeByte;
+    const dataStart = this.#pos;
+    this.#pos = dataStart + length;
+    if (type === Extensions.TimeStamp) {
+      return this.#readTimestamp(dataStart, length);
+    }
+    if (this.#extensionHandler === undefined) {
+      throw new Error(`cannot handle unknown extension ${type}`);
+    }
+    return this.#extensionHandler(
+      type,
+      new DataReader(this.#bytes, dataStart, length, false),
+    );
+  }
+
+  #enterContainer(): void {
+    if (this.#depth >= this.#maxDepth) {
+      throw new Error(
+        `MessagePack nesting exceeds the maximum depth of ${this.#maxDepth}`,
+      );
+    }
+    this.#depth++;
+  }
+
+  #handleArray(length: number): unknown[] {
+    // Every element needs at least one byte. Reject absurd lengths before
+    // allocating an array so a 5-byte header cannot request a 4-billion
+    // element allocation.
+    const remaining = this.#end - this.#pos;
+    if (length > remaining) {
+      throw new IncompleteDataError(
+        `array length ${length} exceeds the remaining ${remaining} bytes`,
+      );
+    }
+    this.#enterContainer();
+    const r: unknown[] = new Array<unknown>(length);
+    for (let i = 0; i < length; ++i) {
+      r[i] = this.#next();
+    }
+    this.#depth--;
+    return r;
+  }
+
+  #handleMap(length: number): unknown {
+    // Every key and value needs at least one byte.
+    const remaining = this.#end - this.#pos;
+    if (length * 2 > remaining) {
+      throw new IncompleteDataError(
+        `map length ${length} exceeds the remaining ${remaining} bytes`,
+      );
+    }
+    this.#enterContainer();
+    const mapMode = this.#mapMode;
+    if (mapMode === "map") {
+      const result = new Map<unknown, unknown>();
+      for (let i = 0; i < length; ++i) {
+        result.set(this.#next(), this.#next());
+      }
+      this.#depth--;
+      return result;
+    }
+    if (mapMode === "object") {
+      const result: Record<string | number, unknown> = {};
+      for (let i = 0; i < length; ++i) {
+        const key = this.#next();
+        if (typeof key !== "string" && typeof key !== "number") {
+          throw new Error(
+            `map key must be string or number, got ${typeof key}`,
+          );
+        }
+        const value = this.#next();
+        setMapObjectProperty(result, key, value);
+      }
+      this.#depth--;
+      return result;
+    }
+
+    // mapMode === "auto": optimistically populate a plain object while keys are
+    // non-digit-starting strings (preserving exact insertion order and avoiding
+    // `[key, value]` tuple allocations). If a numeric or digit-starting string
+    // key appears, buffer remaining entries in flat arrays so a later
+    // non-string/number key can still build an exact Map (preserving 1 vs "1"
+    // and insertion order).
+    const result: Record<string | number, unknown> = {};
+    for (let i = 0; i < length; ++i) {
+      const key = this.#next();
+      const value = this.#next();
+      if (typeof key === "string") {
+        const c0 = key.charCodeAt(0);
+        if (!(c0 >= 48 && c0 <= 57)) {
+          setMapObjectProperty(result, key, value);
+          continue;
+        }
+      } else if (typeof key !== "number") {
+        const map = new Map<unknown, unknown>();
+        for (const k of Object.keys(result)) {
+          map.set(k, result[k]);
+        }
+        map.set(key, value);
+        for (let j = i + 1; j < length; ++j) {
+          map.set(this.#next(), this.#next());
+        }
+        this.#depth--;
+        return map;
+      }
+
+      // Numeric or digit-starting string key: buffer from here in flat arrays.
+      const tailKeys: (string | number)[] = [key];
+      const tailValues: unknown[] = [value];
+      for (let j = i + 1; j < length; ++j) {
+        const k = this.#next();
+        const v = this.#next();
+        if (typeof k !== "string" && typeof k !== "number") {
+          const map = new Map<unknown, unknown>();
+          for (const pk of Object.keys(result)) {
+            map.set(pk, result[pk]);
+          }
+          for (let t = 0; t < tailKeys.length; ++t) {
+            map.set(tailKeys[t], tailValues[t]);
+          }
+          map.set(k, v);
+          for (let r = j + 1; r < length; ++r) {
+            map.set(this.#next(), this.#next());
+          }
+          this.#depth--;
+          return map;
+        }
+        tailKeys.push(k);
+        tailValues.push(v);
+      }
+      for (let t = 0; t < tailKeys.length; ++t) {
+        const tk = tailKeys[t];
+        if (tk !== undefined) {
+          setMapObjectProperty(result, tk, tailValues[t]);
+        }
+      }
+      this.#depth--;
+      return result;
+    }
+    this.#depth--;
+    return result;
+  }
+
+  #next(): unknown {
+    const p = this.#pos;
+    if (p >= this.#end) {
+      throw new IncompleteDataError();
+    }
+    this.#pos = p + 1;
+    const format = this.#bytes[p] ?? 0;
+    if (format <= Formats.positive_fixint_end) {
+      return format;
+    }
+    if (format >= Formats.negative_fixint_start) {
+      return format - 0x100;
+    }
+    if (format <= Formats.fixmap_end) {
+      return this.#handleMap(format & 0x0f);
+    }
+    if (format <= Formats.fixarray_end) {
+      return this.#handleArray(format & 0x0f);
+    }
+    if (format <= Formats.fixstr_end) {
+      return this.#readString(format & 0x1f);
+    }
+
+    switch (format) {
+      case Formats.nil:
+        return undefined;
+      case Formats.never_used:
+        throw new Error("Invalid MessagePack format 0xc1");
+      case Formats.boolean_false:
+        return false;
+      case Formats.boolean_true:
+        return true;
+      case Formats.bin_8:
+        return this.#readBinary(this.#readUint8());
+      case Formats.bin_16:
+        return this.#readBinary(this.#readUint16());
+      case Formats.bin_32:
+        return this.#readBinary(this.#readUint32());
+      case Formats.ext_8:
+        return this.#handleExtension(this.#readUint8());
+      case Formats.ext_16:
+        return this.#handleExtension(this.#readUint16());
+      case Formats.ext_32:
+        return this.#handleExtension(this.#readUint32());
+      case Formats.float_32:
+        return this.#readFloat32();
+      case Formats.float_64:
+        return this.#readFloat64();
+      case Formats.uint_8:
+        return this.#readUint8();
+      case Formats.uint_16:
+        return this.#readUint16();
+      case Formats.uint_32:
+        return this.#readUint32();
+      case Formats.uint_64:
+        return this.#readUint64();
+      case Formats.int_8:
+        return this.#readInt8();
+      case Formats.int_16:
+        return this.#readInt16();
+      case Formats.int_32:
+        return this.#readInt32();
+      case Formats.int_64:
+        return this.#readInt64();
+      case Formats.fixext_1:
+        return this.#handleExtension(1);
+      case Formats.fixext_2:
+        return this.#handleExtension(2);
+      case Formats.fixext_4:
+        return this.#handleExtension(4);
+      case Formats.fixext_8:
+        return this.#handleExtension(8);
+      case Formats.fixext_16:
+        return this.#handleExtension(16);
+      case Formats.str_8:
+        return this.#readString(this.#readUint8());
+      case Formats.str_16:
+        return this.#readString(this.#readUint16());
+      case Formats.str_32:
+        return this.#readString(this.#readUint32());
+      case Formats.array_16:
+        return this.#handleArray(this.#readUint16());
+      case Formats.array_32:
+        return this.#handleArray(this.#readUint32());
+      case Formats.map_16:
+        return this.#handleMap(this.#readUint16());
+      case Formats.map_32:
+        return this.#handleMap(this.#readUint32());
+    }
+  }
+}
+
+const sharedDecoder = /* @__PURE__ */ new Decoder();
+let sharedDecoderInUse = false;
 
 /**
  * Deserializes MessagePack binary data to a JavaScript value.
@@ -810,196 +1647,142 @@ export function deserialize(
   validateNonNegativeInteger("maxDepth", maxDepth);
   const mapMode = options?.mapMode ?? "object";
   const isStreamReader = buffer instanceof DataReader;
-  const reader = isStreamReader ? buffer : new DataReader(buffer);
+  const bytes = isStreamReader ? buffer.asUint8Array() : buffer;
+  const startPos = isStreamReader ? buffer.pos : 0;
+  const end = bytes.byteLength;
 
-  let depth = 0;
-  const enterContainer = () => {
-    if (depth >= maxDepth) {
-      throw new Error(
-        `MessagePack nesting exceeds the maximum depth of ${maxDepth}`,
-      );
-    }
-    depth++;
-  };
-
-  const pos = reader.pos;
-  const originalLittleEndian = reader.littleEndian;
-  reader.littleEndian = false;
+  const useShared = !sharedDecoderInUse;
+  const decoder = useShared ? sharedDecoder : new Decoder();
+  if (useShared) {
+    sharedDecoderInUse = true;
+  }
   try {
-    const handleExtension = (length: number) => {
-      const type = reader.getInt8();
-      const extReader = reader.getDataReader(length);
-      if (type === Extensions.TimeStamp) {
-        return deserializeTimestampExtension(extReader, extensionHandler);
-      }
-      if (extensionHandler === undefined) {
-        throw new Error(`cannot handle unknown extension ${type}`);
-      }
-      return extensionHandler(type, extReader);
-    };
-
-    const handleArray = (length: number) => {
-      // Every element needs at least one byte. Reject absurd lengths before
-      // allocating an array so a 5-byte header cannot request a 4-billion
-      // element allocation.
-      if (length > reader.remainingSize) {
-        throw new IncompleteDataError(
-          `array length ${length} exceeds the remaining ${reader.remainingSize} bytes`,
-        );
-      }
-      enterContainer();
-      const r: unknown[] = new Array<unknown>(length);
-      for (let i = 0; i < length; ++i) {
-        r[i] = next();
-      }
-      depth--;
-      return r;
-    };
-    const handleMap = (length: number) => {
-      // Every key and value needs at least one byte.
-      if (length * 2 > reader.remainingSize) {
-        throw new IncompleteDataError(
-          `map length ${length} exceeds the remaining ${reader.remainingSize} bytes`,
-        );
-      }
-      enterContainer();
-      if (mapMode === "map") {
-        const result = new Map<unknown, unknown>();
-        for (let i = 0; i < length; ++i) {
-          result.set(next(), next());
-        }
-        depth--;
-        return result;
-      }
-      if (mapMode === "object") {
-        const result: Record<string | number, unknown> = {};
-        for (let i = 0; i < length; ++i) {
-          const key = next();
-          if (typeof key !== "string" && typeof key !== "number") {
-            throw new Error(
-              `map key must be string or number, got ${typeof key}`,
-            );
-          }
-          const value = next();
-          setMapObjectProperty(result, key, value);
-        }
-        depth--;
-        return result;
-      }
-      const entries = new Array<[unknown, unknown]>(length);
-      for (let i = 0; i < length; ++i) {
-        entries[i] = [next(), next()];
-      }
-      const result: Record<string | number, unknown> = {};
-      for (const [key, value] of entries) {
-        if (typeof key !== "string" && typeof key !== "number") {
-          depth--;
-          return new Map(entries);
-        }
-        setMapObjectProperty(result, key, value);
-      }
-      depth--;
-      return result;
-    };
-
-    const next = () => {
-      const format = reader.getUint8();
-      if (format <= Formats.positive_fixint_end) {
-        return format;
-      }
-      if (format >= Formats.negative_fixint_start) {
-        return format - 0x100;
-      }
-      if (format <= Formats.fixmap_end) {
-        return handleMap(format & 0x0f);
-      }
-      if (format <= Formats.fixarray_end) {
-        return handleArray(format & 0x0f);
-      }
-      if (format <= Formats.fixstr_end) {
-        return reader.getUTF8String(format & 0x1f);
-      }
-
-      switch (format) {
-        case Formats.nil:
-          return undefined;
-        case Formats.never_used:
-          throw new Error("Invalid MessagePack format 0xc1");
-        case Formats.boolean_false:
-          return false;
-        case Formats.boolean_true:
-          return true;
-        case Formats.bin_8:
-          return reader.getUint8Array(reader.getUint8());
-        case Formats.bin_16:
-          return reader.getUint8Array(reader.getUint16());
-        case Formats.bin_32:
-          return reader.getUint8Array(reader.getUint32());
-        case Formats.ext_8:
-          return handleExtension(reader.getUint8());
-        case Formats.ext_16:
-          return handleExtension(reader.getUint16());
-        case Formats.ext_32:
-          return handleExtension(reader.getUint32());
-        case Formats.float_32:
-          return reader.getFloat32();
-        case Formats.float_64:
-          return reader.getFloat64();
-        case Formats.uint_8:
-          return reader.getUint8();
-        case Formats.uint_16:
-          return reader.getUint16();
-        case Formats.uint_32:
-          return reader.getUint32();
-        case Formats.uint_64:
-          return reader.getBigUintOrUint64();
-        case Formats.int_8:
-          return reader.getInt8();
-        case Formats.int_16:
-          return reader.getInt16();
-        case Formats.int_32:
-          return reader.getInt32();
-        case Formats.int_64:
-          return reader.getBigIntOrInt64();
-        case Formats.fixext_1:
-          return handleExtension(1);
-        case Formats.fixext_2:
-          return handleExtension(2);
-        case Formats.fixext_4:
-          return handleExtension(4);
-        case Formats.fixext_8:
-          return handleExtension(8);
-        case Formats.fixext_16:
-          return handleExtension(16);
-        case Formats.str_8:
-          return reader.getUTF8String(reader.getUint8());
-        case Formats.str_16:
-          return reader.getUTF8String(reader.getUint16());
-        case Formats.str_32:
-          return reader.getUTF8String(reader.getUint32());
-        case Formats.array_16:
-          return handleArray(reader.getUint16());
-        case Formats.array_32:
-          return handleArray(reader.getUint32());
-        case Formats.map_16:
-          return handleMap(reader.getUint16());
-        case Formats.map_32:
-          return handleMap(reader.getUint32());
-      }
-    };
-
-    const result = next();
-    if (!isStreamReader && reader.hasMoreData) {
+    const result = decoder.decode(
+      bytes,
+      startPos,
+      end,
+      extensionHandler,
+      maxDepth,
+      mapMode,
+    );
+    if (isStreamReader) {
+      buffer.pos = decoder.pos;
+    } else if (decoder.pos < end) {
       throw new Error(
-        `Unexpected trailing bytes after MessagePack value (${reader.remainingSize} remaining)`,
+        `Unexpected trailing bytes after MessagePack value (${end - decoder.pos} remaining)`,
       );
     }
     return result;
-  } catch (e) {
-    reader.pos = pos;
-    throw e;
   } finally {
-    reader.littleEndian = originalLittleEndian;
+    decoder.clear();
+    if (useShared) {
+      sharedDecoderInUse = false;
+    }
+  }
+}
+
+/**
+ * Returns a sound lower bound on the byte length of the MessagePack value
+ * starting at `chunk[offset]`.
+ */
+function minMessageBytes(chunk: Uint8Array, offset: number): number {
+  const avail = chunk.length - offset;
+  const format = chunk[offset] ?? 0;
+  if (
+    format <= Formats.positive_fixint_end ||
+    format >= Formats.negative_fixint_start
+  ) {
+    return 1;
+  }
+  if (format <= Formats.fixmap_end) {
+    return 1 + 2 * (format & 0x0f);
+  }
+  if (format <= Formats.fixarray_end) {
+    return 1 + (format & 0x0f);
+  }
+  if (format <= Formats.fixstr_end) {
+    return 1 + (format & 0x1f);
+  }
+  switch (format) {
+    case Formats.nil:
+    case Formats.never_used:
+    case Formats.boolean_false:
+    case Formats.boolean_true:
+      return 1;
+    case Formats.uint_8:
+    case Formats.int_8:
+      return 2;
+    case Formats.uint_16:
+    case Formats.int_16:
+    case Formats.fixext_1:
+      return 3;
+    case Formats.fixext_2:
+      return 4;
+    case Formats.float_32:
+    case Formats.uint_32:
+    case Formats.int_32:
+      return 5;
+    case Formats.fixext_4:
+      return 6;
+    case Formats.float_64:
+    case Formats.uint_64:
+    case Formats.int_64:
+      return 9;
+    case Formats.fixext_8:
+      return 10;
+    case Formats.fixext_16:
+      return 18;
+    case Formats.bin_8:
+    case Formats.str_8:
+      return avail < 2 ? 2 : 2 + (chunk[offset + 1] ?? 0);
+    case Formats.ext_8:
+      return avail < 2 ? 3 : 3 + (chunk[offset + 1] ?? 0);
+    case Formats.bin_16:
+    case Formats.str_16:
+    case Formats.array_16:
+      return avail < 3
+        ? 3
+        : 3 + (((chunk[offset + 1] ?? 0) << 8) | (chunk[offset + 2] ?? 0));
+    case Formats.ext_16:
+      return avail < 3
+        ? 4
+        : 4 + (((chunk[offset + 1] ?? 0) << 8) | (chunk[offset + 2] ?? 0));
+    case Formats.map_16:
+      return avail < 3
+        ? 3
+        : 3 + 2 * (((chunk[offset + 1] ?? 0) << 8) | (chunk[offset + 2] ?? 0));
+    case Formats.bin_32:
+    case Formats.str_32:
+    case Formats.array_32:
+      return avail < 5
+        ? 5
+        : 5 +
+            ((((chunk[offset + 1] ?? 0) << 24) |
+              ((chunk[offset + 2] ?? 0) << 16) |
+              ((chunk[offset + 3] ?? 0) << 8) |
+              (chunk[offset + 4] ?? 0)) >>>
+              0);
+    case Formats.ext_32:
+      return avail < 5
+        ? 6
+        : 6 +
+            ((((chunk[offset + 1] ?? 0) << 24) |
+              ((chunk[offset + 2] ?? 0) << 16) |
+              ((chunk[offset + 3] ?? 0) << 8) |
+              (chunk[offset + 4] ?? 0)) >>>
+              0);
+    case Formats.map_32:
+      return avail < 5
+        ? 5
+        : 5 +
+            2 *
+              ((((chunk[offset + 1] ?? 0) << 24) |
+                ((chunk[offset + 2] ?? 0) << 16) |
+                ((chunk[offset + 3] ?? 0) << 8) |
+                (chunk[offset + 4] ?? 0)) >>>
+                0);
+    default:
+      return 1;
   }
 }
 
@@ -1026,6 +1809,22 @@ class MessageFramer {
     return this.#items.length === 0;
   }
 
+  /**
+   * Returns the exact total byte length of the current in-progress message when
+   * no further items or header length bytes remain (e.g. a top-level or
+   * trailing `bin`/`str`/`ext` payload), or `undefined` otherwise.
+   */
+  get exactSize(): number | undefined {
+    if (
+      this.#pendingItems === 0 &&
+      this.#lengthBytes === 0 &&
+      this.#payloadBytes > 0
+    ) {
+      return this.#size + this.#payloadBytes;
+    }
+    return undefined;
+  }
+
   reset(): void {
     this.#items.length = 0;
     this.#items.push(1);
@@ -1050,8 +1849,7 @@ class MessageFramer {
         this.#payloadBytes -= skip;
         offset += skip;
       } else {
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- The loop bounds offset to the chunk.
-        const byte = chunk[offset++]!;
+        const byte = chunk[offset++] ?? 0;
         if (this.#lengthBytes > 0) {
           this.#length = this.#length * 256 + byte;
           this.#lengthBytes--;
@@ -1061,8 +1859,7 @@ class MessageFramer {
           }
         } else {
           const parent = this.#items.length - 1;
-          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- An incomplete frame has a parent entry.
-          this.#items[parent] = this.#items[parent]! - 1;
+          this.#items[parent] = (this.#items[parent] ?? 0) - 1;
           this.#pendingItems--;
           this.#readFormat(byte);
           this.#checkMinSize(this.#size + (offset - start));
@@ -1221,17 +2018,27 @@ export class DeserializerStream extends TransformStream<Uint8Array, unknown> {
     validateNonNegativeInteger("maxDepth", maxDepth);
 
     const framer = new MessageFramer(maxSize, maxDepth);
-    const decodeOptions: DeserializeOptions = { maxDepth, mapMode };
+    const decoder = new Decoder();
     let partial: Uint8Array | undefined;
     let partialLength = 0;
 
-    const append = (bytes: Uint8Array): void => {
+    const append = (bytes: Uint8Array, exactSize?: number): void => {
       const needed = partialLength + bytes.length;
       if (!partial || partial.length < needed) {
-        const capacity = Math.max(256, needed, (partial?.length ?? 0) * 2);
-        const next = new Uint8Array(
-          maxSize === 0 ? capacity : Math.min(maxSize, capacity),
-        );
+        let capacity: number;
+        if (
+          exactSize !== undefined &&
+          exactSize >= needed &&
+          (maxSize > 0 || exactSize <= MAX_UNBOUNDED_PREALLOC)
+        ) {
+          capacity = exactSize;
+        } else {
+          capacity = Math.max(256, needed, (partial?.length ?? 0) * 2);
+          if (maxSize > 0) {
+            capacity = Math.min(maxSize, capacity);
+          }
+        }
+        const next = new Uint8Array(capacity);
         if (partial) next.set(partial.subarray(0, partialLength));
         partial = next;
       }
@@ -1261,48 +2068,67 @@ export class DeserializerStream extends TransformStream<Uint8Array, unknown> {
     super({
       transform(chunk, controller) {
         let offset = 0;
-        while (offset < chunk.length) {
-          if (!partial && extensionHandler === undefined) {
-            // Decode complete values directly. A split value falls back to
-            // the framer, which keeps its place across subsequent chunks.
-            const bounded = maxSize > 0 && chunk.length - offset > maxSize;
-            const reader = new DataReader(
-              bounded ? chunk.subarray(offset, offset + maxSize) : chunk,
-              bounded ? 0 : offset,
-            );
-            try {
-              while (reader.hasMoreData) {
-                controller.enqueue(
-                  deserialize(reader, undefined, decodeOptions),
-                );
-                if (bounded) {
-                  offset += reader.pos;
+        try {
+          while (offset < chunk.length) {
+            if (!partial && extensionHandler === undefined) {
+              // Decode complete values directly when the top-level header fits
+              // in the available (and maxSize-bounded) window. A truncated or
+              // oversized value falls back to the framer, which enforces
+              // maxSize and keeps its place across subsequent chunks.
+              let fellBack = false;
+              while (offset < chunk.length) {
+                const avail = chunk.length - offset;
+                const limit =
+                  maxSize > 0 && avail > maxSize
+                    ? offset + maxSize
+                    : chunk.length;
+                if (minMessageBytes(chunk, offset) > limit - offset) {
+                  fellBack = true;
+                  break;
+                }
+                try {
+                  const value = decoder.decode(
+                    chunk,
+                    offset,
+                    limit,
+                    undefined,
+                    maxDepth,
+                    mapMode,
+                  );
+                  offset = decoder.pos;
+                  controller.enqueue(value);
+                } catch (error) {
+                  if (!(error instanceof IncompleteDataError)) throw error;
+                  fellBack = true;
                   break;
                 }
               }
-              if (!bounded) {
+              if (!fellBack) {
                 return;
               }
-              continue;
-            } catch (error) {
-              if (!(error instanceof IncompleteDataError)) throw error;
-              if (!bounded) {
-                offset += reader.pos;
-              }
             }
+            const end = framer.read(chunk, offset);
+            const bytes = chunk.subarray(offset, end);
+            if (!framer.complete) {
+              append(bytes, framer.exactSize);
+              return;
+            }
+            const message = finishPartial(bytes);
+            framer.reset();
+            controller.enqueue(
+              decoder.decode(
+                message,
+                0,
+                message.byteLength,
+                extensionHandler,
+                maxDepth,
+                mapMode,
+              ),
+            );
+            offset = end;
           }
-          const end = framer.read(chunk, offset);
-          const bytes = chunk.subarray(offset, end);
-          if (!framer.complete) {
-            append(bytes);
-            return;
-          }
-          const message = finishPartial(bytes);
-          framer.reset();
-          controller.enqueue(
-            deserialize(message, extensionHandler, decodeOptions),
-          );
-          offset = end;
+        } finally {
+          decoder.clear();
         }
       },
       flush() {

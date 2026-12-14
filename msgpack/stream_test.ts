@@ -144,18 +144,20 @@ test("DeserializerStream reports an extension failure without retrying the handl
 });
 
 test("DeserializerStream decodes a fragmented array once", async () => {
-  const value = Array.from({ length: 256 }, () => "abc");
+  const value = Array.from({ length: 256 }, () => "äbc");
   const encoded = serialize(value);
-  const reads = vi.spyOn(DataReader.prototype, "getUint8");
+  const decodeSpy = vi.spyOn(DataReader.textDecoder, "decode");
   try {
     const input = streamFrom([...splitChunks(encoded, 7), Uint8Array.of(7)]);
     assertEquals(
       await Array.fromAsync(input.pipeThrough(new DeserializerStream())),
       [value, 7],
     );
-    expect(reads.mock.calls.length).toBeLessThanOrEqual(value.length + 3);
+    // Header lookahead skips speculative decode on the 7-byte first chunk, so
+    // each string element is decoded exactly once when the full array arrives.
+    expect(decodeSpy.mock.calls.length).toBe(value.length);
   } finally {
-    reads.mockRestore();
+    decodeSpy.mockRestore();
   }
 });
 
@@ -297,4 +299,79 @@ test("DeserializerStream respects mapMode on direct and fragmented messages", as
       [1, "one"],
     ]),
   ]);
+});
+
+test("DeserializerStream - fragmented large bin_32 and str_32 with exact pre-allocation", async () => {
+  // Large bin_32 (> 65535 bytes) split mid-header (2 bytes) + 13 KiB payload chunks
+  const binPayload = new Uint8Array(90_000);
+  for (let i = 0; i < binPayload.length; i++) binPayload[i] = i & 0xff;
+  const encodedBin = serialize(binPayload);
+  assertEquals(encodedBin[0], 0xc6); // bin_32
+  const binChunks = [
+    encodedBin.subarray(0, 2),
+    ...splitChunks(encodedBin.subarray(2), 13_000),
+  ];
+  const binResults = await Array.fromAsync(
+    streamFrom(binChunks).pipeThrough(new DeserializerStream()),
+  );
+  assertEquals(binResults.length, 1);
+  const decodedBin = binResults[0] as Uint8Array;
+  assertEquals(decodedBin, binPayload);
+  assertEquals(decodedBin.buffer.byteLength, encodedBin.byteLength);
+
+  // Large str_32 (> 65535 bytes, mixed ASCII + multi-byte UTF-8) split across chunks
+  const strPayload = "hello-äöü-😀-".repeat(6000); // > 70 KiB UTF-8
+  const encodedStr = serialize(strPayload);
+  assertEquals(encodedStr[0], 0xdb); // str_32
+  const strChunks = [
+    encodedStr.subarray(0, 3),
+    ...splitChunks(encodedStr.subarray(3), 11_111),
+  ];
+  const strResults = await Array.fromAsync(
+    streamFrom(strChunks).pipeThrough(new DeserializerStream()),
+  );
+  assertEquals(strResults, [strPayload]);
+
+  // Trailing bin_32 inside a map: exactSize still right-sizes the backing buffer
+  const wrapped = { id: 42, data: binPayload };
+  const encodedWrapped = serialize(wrapped);
+  const wrappedChunks = splitChunks(encodedWrapped, 15_000);
+  const wrappedResults = await Array.fromAsync(
+    streamFrom(wrappedChunks).pipeThrough(new DeserializerStream()),
+  );
+  assertEquals(wrappedResults.length, 1);
+  const decodedWrapped = wrappedResults[0] as { id: number; data: Uint8Array };
+  assertEquals(decodedWrapped.id, 42);
+  assertEquals(decodedWrapped.data, binPayload);
+  assertEquals(
+    decodedWrapped.data.buffer.byteLength,
+    encodedWrapped.byteLength,
+  );
+});
+
+test("DeserializerStream - byte-by-byte fragmented stream across all MessagePack types", async () => {
+  const s = new Serializer();
+  const expected: unknown[] = [
+    42,
+    -10,
+    200,
+    40_000,
+    100_000,
+    2n ** 60n,
+    1.5,
+    "short",
+    "a".repeat(40),
+    new Uint8Array([1, 2, 3, 4, 5]),
+    new Date(1_700_000_000_000),
+    new Date(1_700_000_000_123),
+    [1, "two", { three: 3 }],
+  ];
+  for (const item of expected) {
+    s.add(item);
+  }
+  const all = s.getCopy();
+  const results = await Array.fromAsync(
+    streamFrom(splitChunks(all, 1)).pipeThrough(new DeserializerStream()),
+  );
+  assertEquals(results, expected);
 });
