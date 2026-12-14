@@ -228,7 +228,7 @@ async function openTransport(
     }
     return conn;
   }
-  // Rewritten to `#socket` by scripts/build.mjs so browser bundles resolve to the browser stub.
+  // Rewritten to `#socket` by scripts/tasks.ts so browser bundles resolve to the browser stub.
   const socket = await import("../helper/socket.ts");
   if (url.protocol === "unix:") {
     return await socket.connectUnix(url.pathname, signal);

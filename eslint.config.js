@@ -11,7 +11,7 @@ export default defineConfig(
   },
   js.configs.recommended,
   {
-    // The build/helper scripts are plain ESM and run in Node.js.
+    // Config files (e.g. eslint.config.js) are plain ESM and run in Node.js.
     files: ["**/*.{js,mjs,cjs}"],
     languageOptions: {
       globals: {
